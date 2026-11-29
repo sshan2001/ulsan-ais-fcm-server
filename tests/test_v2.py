@@ -172,6 +172,35 @@ class V2FeedTests(unittest.TestCase):
         for raw in ("2026-11-29 11:00:00", "0001-01-01T00:00:00+09:00", "11:00"):
             self.assertIsNone(service.ais_observed_at({"positionTime": raw, "lastUpdated": NOW}))
 
+    def test_alert_history_shows_pilot_alerts_only_to_their_recipients(self):
+        # 도선 알림은 받은 기기에만 보이고, 기기 토큰은 응답에 절대 나오지 않는다.
+        # 3.2.2 앱(토큰 없이 조회)에는 도선 알림 기록이 섞이지 않는다.
+        history_dir = self.enterContext(tempfile.TemporaryDirectory())
+        with patch.object(service, "EVENT_FILE", service.Path(history_dir) / "history-test.json"):
+            service.write_json(service.EVENT_FILE, [])
+            service.append_event_history([
+                {"type": "pilot_forecast_changed", "shipName": "A SHIP", "body": "[온산] A SHIP · P.O.B",
+                 "recipientTokens": ["phone-a"], "success": 1, "time": NOW},
+                {"type": "check_ais_state_change", "time": NOW},
+            ])
+            legacy = self.client.get("/alert-history", headers=KEY).json
+            phone_a = self.client.get("/alert-history", headers={**KEY, "X-Device-Token": "phone-a"}).json
+            phone_b = self.client.get("/alert-history", headers={**KEY, "X-Device-Token": "phone-b"}).json
+        self.assertEqual([e["type"] for e in legacy["recentHistory"]], ["check_ais_state_change"])
+        self.assertEqual([e["type"] for e in phone_b["recentHistory"]], ["check_ais_state_change"])
+        self.assertEqual([e["type"] for e in phone_a["recentHistory"]], ["pilot_forecast_changed", "check_ais_state_change"])
+        for response in (legacy, phone_a, phone_b):
+            self.assertNotIn("phone-a", str(response))
+
+    def test_upa_update_time_is_korean_local_time(self):
+        # 실제 UPA 응답은 updtTm = '2026-11-29 11:51:33' (한국 시각, 시간대 표시 없음).
+        self.assertEqual(
+            service.ais_observed_at({"updtTm": "2026-11-29 11:51:33"}),
+            "2026-11-29T02:51:33+00:00",
+        )
+        self.assertIsNone(service.ais_observed_at({"updtTm": "-"}))
+        self.assertIsNone(service.ais_observed_at({"updtTm": "2026-13-40 99:00:00"}))
+
     def test_auto_cycle_collects_even_without_firebase_and_reuses_the_ais_read(self):
         with patch.object(service, "fetch_upa_ais_list", return_value=SAMPLE_AIS) as fetch:
             with patch.object(service, "collect_v2_pilot_if_due") as collect_pilot:

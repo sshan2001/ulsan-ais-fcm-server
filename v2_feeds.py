@@ -1,6 +1,6 @@
 import re
 from dataclasses import dataclass, replace
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from html import unescape
 from threading import Lock
 
@@ -51,7 +51,18 @@ def ais_observed_at(item):
                 return parsed.astimezone(timezone.utc).isoformat()
         except (ValueError, OverflowError):
             continue
+    # 실제 울산항만공사 AIS는 updtTm = 'YYYY-MM-DD HH:MM:SS'(한국 시각, 시간대 표시 없음)만 준다.
+    value = item.get("updtTm")
+    if isinstance(value, str):
+        try:
+            parsed = datetime.strptime(value.strip(), "%Y-%m-%d %H:%M:%S")
+            return parsed.replace(tzinfo=_KST_ZONE).astimezone(timezone.utc).isoformat()
+        except ValueError:
+            pass
     return None
+
+
+_KST_ZONE = timezone(timedelta(hours=9))
 
 
 _HTML_ROW = re.compile(r"<tr\b[^>]*>(.*?)</tr>", re.IGNORECASE | re.DOTALL)

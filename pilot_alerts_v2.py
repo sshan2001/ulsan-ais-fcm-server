@@ -166,6 +166,17 @@ def _ship_key(value):
     return re.sub(r"[^A-Z0-9가-힣]", "", value.upper()) if isinstance(value, str) else ""
 
 
+def _match_forecast(key, forecasts):
+    """3.2.2 앱과 같은 규칙: 같은 이름 우선, 없으면 둘 다 5글자 이상일 때 한쪽이 다른 쪽을 포함."""
+    row = forecasts.get(key)
+    if row is not None or len(key) < 5:
+        return row
+    for other, candidate in forecasts.items():
+        if len(other) >= 5 and (other in key or key in other):
+            return candidate
+    return None
+
+
 def _schedule_key(row, checked_at):
     _, status = _pilot_status(_text(row, "status"))
     clock = _text(row, "time")
@@ -229,7 +240,7 @@ class PilotAlertTracker:
             next_snapshot = {}
             for key, candidates in recipients.items():
                 previous = self._previous.get(key)
-                row = forecasts.get(key)
+                row = _match_forecast(key, forecasts)
                 # Absence in a later snapshot does not erase already-seen forecasts.
                 current = _schedule_key(row, checked_at) if row is not None else previous
                 next_snapshot[key] = current

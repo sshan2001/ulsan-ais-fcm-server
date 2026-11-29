@@ -40,6 +40,19 @@ class PilotAlertTrackerTest(unittest.TestCase):
         self.assertEqual(tracker.observe([forecast("POB", "09:21")], "2026-11-29T00:03:00Z", watch)[0].tokens, ["new-app"])
         self.assertEqual(tracker.observe([forecast("PROCESSING")], "2026-11-29T00:00:45Z", watch), [])
 
+    def test_watch_name_matches_forecast_name_like_3_2_2(self):
+        # 3.2.2 병합 규칙: 정확히 같은 이름 우선, 없으면 둘 다 5글자 이상일 때 한쪽이 다른 쪽을 포함.
+        tracker = PilotAlertTracker()
+        watch = {"phone": watch_settings(ship="SAMPLE STAR II")}
+        tracker.observe([forecast("PROCESSING")], "2026-11-29T00:00:00Z", watch)
+        events = tracker.observe([forecast("P.O.B")], "2026-11-29T00:01:00Z", watch)
+        self.assertEqual([event.tokens for event in events], [["phone"]])
+        # 짧은 이름(5글자 미만)은 포함 관계로 잡지 않는다.
+        short = PilotAlertTracker()
+        short_watch = {"phone": watch_settings(ship="STAR")}
+        short.observe([forecast("PROCESSING")], "2026-11-29T00:00:00Z", short_watch)
+        self.assertEqual(short.observe([forecast("P.O.B")], "2026-11-29T00:01:00Z", short_watch), [])
+
     def test_kst_date_rollover_does_not_repeat_the_same_forecast(self):
         tracker = PilotAlertTracker()
         watch = {"phone": watch_settings()}
@@ -149,7 +162,9 @@ class PilotAlertApiTest(unittest.TestCase):
         self.assertEqual(title, "도선예보 변경")
         self.assertEqual(body, pilot_message(forecast("P.O.B")))
         self.assertEqual(data["eventType"], "pilot_forecast_changed")
-        record = self.client.get("/alert-history", headers=self.headers).json["recentHistory"][0]
+        # 도선 알림 기록은 받은 기기(토큰)로 조회할 때만 보인다.
+        record = self.client.get("/alert-history", headers={**self.headers, "X-Device-Token": "phone"}).json["recentHistory"][0]
+        self.assertNotIn("recipientTokens", record)
         self.assertEqual(record["type"], "pilot_forecast_changed")
         self.assertEqual(record["body"], body)
         self.assertEqual(record["eventTime"], fetched_at)

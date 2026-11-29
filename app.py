@@ -725,6 +725,8 @@ def record_pilot_alert_changes(rows: List[Dict[str, Any]], fetched_at: str) -> N
                 "time": fetched_at,
                 "sentAt": sent_at,
                 "success": result["success"],
+                # 받은 기기만 /alert-history에서 이 기록을 본다(응답에는 절대 내보내지 않음).
+                "recipientTokens": list(alert.tokens),
             })
     append_event_history(entries)
 
@@ -3652,6 +3654,25 @@ def ais_state():
     })
 
 
+def visible_history_for_device(history: Any, token: str) -> List[Dict[str, Any]]:
+    """도선 알림 기록은 그 알림을 받은 기기에만 보인다. 기기 토큰은 응답에서 지운다.
+    토큰 없이 조회하는 3.2.2 앱에는 도선 알림 기록이 나오지 않는다."""
+    if not isinstance(history, list):
+        return []
+    token = token.strip()
+    visible = []
+    for entry in history:
+        if not isinstance(entry, dict):
+            continue
+        recipients = entry.get("recipientTokens")
+        if entry.get("type") == "pilot_forecast_changed" and not (
+            token and isinstance(recipients, list) and token in recipients
+        ):
+            continue
+        visible.append({key: value for key, value in entry.items() if key != "recipientTokens"})
+    return visible
+
+
 @app.get("/alert-history")
 def alert_history():
     if not require_api_key():
@@ -3660,11 +3681,12 @@ def alert_history():
     with event_history_lock:
         history = read_json(EVENT_FILE, [])
     alert_state = read_json(AIS_ALERT_FILE, {})
+    history = visible_history_for_device(history, request.headers.get("X-Device-Token", ""))
 
     return jsonify({
         "ok": True,
         "historyCount": len(history),
-        "recentHistory": history[:30] if isinstance(history, list) else [],
+        "recentHistory": history[:30],
         "cooldownCount": len(alert_state) if isinstance(alert_state, dict) else 0,
         "cooldownState": alert_state if isinstance(alert_state, dict) else {},
         "cooldownMinutes": AIS_ALERT_COOLDOWN_MINUTES,
