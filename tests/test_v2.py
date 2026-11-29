@@ -141,6 +141,20 @@ class V2FeedTests(unittest.TestCase):
         self.assertEqual(self.get("/v2/pilot-forecast").json, {**fresh, "stale": True, "failedAt": LATER})
         alert.assert_called_once()
 
+    def test_pilot_board_is_requested_over_http_like_the_app(self):
+        # www.ulsanpilot.co.kr 의 HTTPS 인증서가 주소와 맞지 않아(실제 운영에서 SSLError) 앱처럼 http로 받는다.
+        with patch.object(service, "record_pilot_alert_changes", create=True):
+            with patch.object(service.requests, "post", side_effect=[
+                remote_response(pilot_html()),
+                remote_response(pilot_html("TOMORROW TEST")),
+            ]) as post:
+                service.collect_v2_pilot_if_due(monotonic_now=100.0)
+        urls = [call.args[0] for call in post.call_args_list]
+        self.assertEqual(urls, [
+            "http://www.ulsanpilot.co.kr/main/get_cz_or_assign_s.php",
+            "http://www.ulsanpilot.co.kr/main/get_cz_or_assign_s02.php",
+        ])
+
     def test_explicit_empty_forecast_board_is_a_successful_snapshot(self):
         empty_board = "<tr><td colspan='20'>조회된 자료가 없습니다.</td></tr>"
         with patch.object(service.requests, "post", side_effect=[

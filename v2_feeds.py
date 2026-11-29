@@ -62,7 +62,8 @@ _PILOT_TIME = re.compile(r"\d{1,2}:\d{2}")
 _EMPTY_PILOT_BOARD = re.compile(
     r"(?:(?:조회된|등록된) )?(?:자료|데이터|도선예보)(?:가|는) 없습니다\.?"
 )
-_PILOT_BASE = "https://www.ulsanpilot.co.kr"
+# https는 사이트 인증서가 www 주소와 맞지 않아 실패한다(운영 SSLError). 앱과 같이 http를 쓴다.
+_PILOT_BASE = "http://www.ulsanpilot.co.kr"
 _PILOT_ENDPOINTS = (
     ("오늘", "get_cz_or_assign_s.php"),
     ("내일", "get_cz_or_assign_s02.php"),
