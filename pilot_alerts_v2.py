@@ -102,12 +102,43 @@ _BERTHS = {
 _REGIONAL_BERTH = re.compile(r"[A-Z]+(?:[-.][A-Z]+)*(?:[1-9]\d*)?(?:#[1-9]\d*(?:-[1-9]\d*)?)?")
 _DASHES = str.maketrans({"－": "-", "–": "-", "—": "-"})
 _BUOYS = {"SKB": "SK 부이", "SK-B": "SK 부이", "SOIL-BY": "S-Oil 부이"}
+_PILOT_POINTS = {"P/S", "PS", "P.S", "P.S."}
+_NUMBERED_AIS_BERTHS = (
+    (re.compile(r"P#([1-9])"), "울산본항 {}부두"),
+    (re.compile(r"SK#?([1-8])"), "울산본항 SK{}부두"),
+    (re.compile(r"OTK#?([12])"), "온산항 OTK{}부두"),
+    (re.compile(r"S[.-]?OIL#?([1-4])"), "온산항 S-Oil {}부두"),
+    (re.compile(r"(?:OP|OS|ONSAN)#?([1-4])"), "온산항 온산{}부두"),
+)
+# The AIS chart may represent fewer berths than the pilot board. Use exact zone
+# names for learning and leave aggregate terminal codes unpaired.
+_NAMED_AIS_BERTHS = {
+    ("본항", "염포부두"): "울산본항 염포부두",
+    ("본항", "UTT부두"): "울산본항 UTT부두",
+    ("본항", "가스부두"): "울산본항 가스부두",
+    ("본항", "석탄부두"): "울산본항 석탄부두",
+    ("본항", "양곡부두"): "울산본항 양곡부두",
+    ("본항", "자동차부두"): "울산본항 자동차부두",
+    ("본항", "현대자동차부두"): "울산본항 자동차부두",
+    ("온산", "대한유화부두"): "온산항 대한유화부두",
+    ("온산", "달포부두"): "온산항 달포부두",
+    ("신항", "신항컨부두"): "울산신항 신항컨부두",
+    ("신항", "용연부두"): "울산신항 용연부두",
+    ("신항", "LS MNM 신항부두"): "울산신항 LS MNM 신항부두",
+    ("신항", "UTK 신항부두"): "울산신항 UTK 신항부두",
+    ("신항", "대한통운신항부두"): "울산신항 대한통운신항부두",
+    ("미포", "미포부두"): "미포항 미포부두",
+}
+
+
+def _pilot_place_code(raw: str) -> str:
+    code = re.sub(r"\s+", "", raw.upper())
+    return re.sub(r"NO\.?(?=\d+$)", "", code, count=1).translate(_DASHES)
 
 
 def _destination(raw):
-    code = re.sub(r"\s+", "", raw.upper())
-    code = re.sub(r"NO\.?(?=\d+$)", "", code, count=1).translate(_DASHES)
-    if code in {"P/S", "PS", "P.S", "P.S."}:
+    code = _pilot_place_code(raw)
+    if code in _PILOT_POINTS:
         return "외항", "도선점(P/S)", False
     if re.fullmatch(r"(?:M-?[1-7]|E-?[1-3])", code):
         return "외항", f"{code.replace('-', '')} 묘박지", False
@@ -136,6 +167,56 @@ def _destination(raw):
     if not _REGIONAL_BERTH.fullmatch(code):
         region = "기타"
     return region, f"{name} {number}번석" if number else name, True
+
+
+@dataclass(frozen=True)
+class BerthDestination:
+    key: str
+    name: str
+    region: str
+    ais_name: str | None = None
+
+
+def berthing_destination(raw: str) -> BerthDestination | None:
+    if not isinstance(raw, str):
+        return None
+    region, name, is_berth = _destination(raw)
+    if not is_berth or region == "기타":
+        return None
+
+    code = _pilot_place_code(raw)
+    ais_name = _NAMED_AIS_BERTHS.get((region, name))
+    for pattern, label in _NUMBERED_AIS_BERTHS:
+        match = pattern.fullmatch(code)
+        if match is not None:
+            ais_name = label.format(match[1])
+            break
+    if ais_name is not None:
+        name = ais_name
+    key = f"{region}:{_pilot_place_code(name)}"
+    return BerthDestination(key, name, region, ais_name)
+
+
+def matches_ais_berth(destination: BerthDestination, actual_name: str) -> bool:
+    return (
+        destination.ais_name is not None and isinstance(actual_name, str)
+        and _pilot_place_code(destination.ais_name) == _pilot_place_code(actual_name)
+    )
+
+
+def is_inbound_origin(raw: str) -> bool:
+    if not isinstance(raw, str):
+        return False
+    code = _pilot_place_code(raw)
+    return (
+        code in _PILOT_POINTS or code in {"도선점", "도선점(P/S)"}
+        or re.fullmatch(r"(?:M[-#]?[1-7]|E[-#]?[1-3])(?:묘박지)?", code) is not None
+        or re.fullmatch(r"(?:SK|S[.-]?OIL)(?:[-_]?(?:BUOY|BY|B)|부이)(?:[-_#]?[1-9]\d*)?(?:부이)?", code) is not None
+    )
+
+
+def is_pob_status(raw: str) -> bool:
+    return isinstance(raw, str) and re.fullmatch(r"P\s*\.?\s*O\s*\.?\s*B\.?", raw.strip().upper()) is not None
 
 
 def _estimated_berth_time(clock):

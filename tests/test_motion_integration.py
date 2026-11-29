@@ -1,0 +1,297 @@
+from datetime import UTC, datetime, timedelta, timezone
+import importlib
+from math import degrees
+import os
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import patch
+
+from motion_judgment import MotionPhase
+
+
+with tempfile.TemporaryDirectory() as data_dir, patch.dict(
+    os.environ, {"AUTO_CHECK_ENABLED": "false", "DATA_DIR": data_dir},
+):
+    server = importlib.import_module("app")
+
+
+SHIP_NAME = "SAMPLE STAR"
+MMSI = "900000103"
+KST = timezone(timedelta(hours=9))
+FIRST_REPORT = datetime(2026, 11, 29, 12, 0, tzinfo=KST)
+SERVER_TIME = datetime(2026, 11, 29, 3, 30, tzinfo=UTC)
+BERTH_LAT = 35.531730
+BERTH_LON = 129.373200
+BERTH = "울산본항 1부두"
+HEADERS = {"X-API-Key": "local-motion-test-key"}
+
+
+class SampleClock(datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return SERVER_TIME.replace(tzinfo=None) if tz is None else SERVER_TIME.astimezone(tz)
+
+
+def sample_ais(minute, metres_north=0, *, speed=0):
+    row = {
+        "aisVsslNm": SHIP_NAME,
+        "aisMmsi": MMSI,
+        "lat": BERTH_LAT + degrees(metres_north / 6_371_000),
+        "lot": BERTH_LON,
+        "sog": speed,
+        "oprtlStts": "정박" if speed == 0 else "이동중",
+    }
+    if minute is None:
+        row["fetchedAt"] = SERVER_TIME.isoformat()
+    else:
+        row["updtTm"] = (FIRST_REPORT + timedelta(minutes=minute)).strftime("%Y-%m-%d %H:%M:%S")
+    return row
+
+
+class MotionIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        data = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.enterContext(patch.multiple(
+            server,
+            SERVER_API_KEY=HEADERS["X-API-Key"],
+            WATCH_FILE=data / "watch.json",
+            EVENT_FILE=data / "history.json",
+            AIS_ALERT_FILE=data / "ais-alert.json",
+            AIS_SHIP_STATE_FILE=data / "ais-state.json",
+            AIS_BASELINE_FILE=data / "ais-baseline.json",
+            PORTMIS_FILE=data / "portmis.json",
+            SERVER_HEALTH_FILE=data / "server-health.json",
+            datetime=SampleClock,
+            firebase_ready=True,
+            v2_ais_cache=server.V2FeedCache(),
+            v2_pilot_cache=server.V2FeedCache(),
+        ))
+        self.enterContext(patch.object(server, "AIS_MOTION_MODE", "active", create=True))
+        if hasattr(server, "motion_tracker"):
+            self.enterContext(patch.object(server, "motion_tracker", type(server.motion_tracker)()))
+        self.enterContext(patch.object(server, "motion_persistence", server.MotionPersistence()))
+        self.enterContext(patch.object(server, "init_firebase"))
+        self.enterContext(patch.object(server, "ensure_auto_checker_running"))
+        self.enterContext(patch.object(server, "update_health_from_check_result"))
+        self.fetch = self.enterContext(patch.object(server, "fetch_upa_ais_list"))
+        self.pilot_fetch = self.enterContext(patch.object(server, "collect_v2_pilot_if_due"))
+        self.fcm = self.enterContext(patch.object(
+            server, "send_fcm_to_tokens", return_value={"ok": True, "success": 1, "errors": []},
+        ))
+        self.client = server.app.test_client()
+
+    def register(self, token):
+        response = self.client.post("/register-watch", headers=HEADERS, json={
+            "token": token, "ships": [SHIP_NAME],
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json["ships"], [SHIP_NAME])
+        self.assertTrue(response.json["registered"])
+
+    def set_notification(self, token, enabled):
+        response = self.client.post("/set-ship-notification", headers=HEADERS, json={
+            "token": token, "shipName": SHIP_NAME, "enabled": enabled,
+        })
+        self.assertEqual(response.status_code, 200)
+        self.assertIs(response.json["notificationEnabled"], enabled)
+        self.assertEqual(response.json["notificationOffShips"], [] if enabled else [SHIP_NAME])
+
+    def auto_report(self, row):
+        self.fetch.return_value = [row]
+        return server.run_v2_auto_cycle()
+
+    def history(self, token=None):
+        headers = HEADERS if token is None else {**HEADERS, "X-Device-Token": token}
+        response = self.client.get("/alert-history", headers=headers)
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(set(response.json), {
+            "ok", "historyCount", "recentHistory", "cooldownCount", "cooldownState",
+            "cooldownMinutes", "time",
+        })
+        return response.json
+
+    def test_active_auto_cycle_records_one_departure_after_a_new_report_for_unmuted_device(self):
+        self.register("phone-enabled")
+        self.register("phone-muted")
+        self.set_notification("phone-muted", False)
+        self.auto_report(sample_ais(0))
+        self.auto_report(sample_ais(1))
+        self.auto_report(sample_ais(2, 22, speed=0.3))
+        self.auto_report(sample_ais(2, 37, speed=0.5))
+        self.auto_report(sample_ais(None, 37, speed=0.5))
+        self.fcm.assert_not_called()
+
+        transition = self.auto_report(sample_ais(3, 37, speed=0.5))
+        self.auto_report(sample_ais(4, 55, speed=0.5))
+        self.auto_report(sample_ais(5, 80, speed=0.5))
+        self.assertEqual(self.fetch.call_count, 8)
+        self.assertEqual(self.pilot_fetch.call_count, 8)
+        self.fcm.assert_called_once()
+        targets, _, _, payload = self.fcm.call_args.args
+        self.assertEqual(list(targets), ["phone-enabled"])
+        self.assertEqual(payload["eventType"], "departure_detected")
+        event_time = (FIRST_REPORT + timedelta(minutes=3)).astimezone(UTC).isoformat()
+        self.assertEqual(payload["eventTime"], event_time)
+        self.assertEqual(payload["sourceTime"], event_time)
+        self.assertEqual(payload["sentAt"], SERVER_TIME.isoformat())
+        self.assertEqual(transition["eventCount"], 1)
+
+        for token in (None, "phone-enabled"):
+            history = self.history(token)
+            self.assertEqual(history["historyCount"], 1)
+            entry = history["recentHistory"][0]
+            self.assertEqual(entry["type"], "check_ais_state_change")
+            self.assertEqual(len(entry["events"]), 1)
+            # The installed app reads the envelope time, independent of the nested event.
+            self.assertEqual(entry["time"], event_time)
+            self.assertEqual(entry["events"][0]["eventType"], "departure_detected")
+            self.assertEqual(entry["events"][0]["eventTime"], event_time)
+            self.assertEqual(entry["events"][0]["sentAt"], SERVER_TIME.isoformat())
+            movement = entry["events"][0]["motion"]
+            self.assertEqual(movement["previousPhase"], MotionPhase.BERTHED.value)
+            self.assertEqual(movement["phase"], MotionPhase.DEPARTING.value)
+            self.assertEqual(movement["speed"], 0.5)
+            self.assertAlmostEqual(movement["referenceDistanceM"], 37.0, places=1)
+            self.assertNotIn("recipientTokens", str(entry))
+            self.assertNotIn("phone-enabled", str(entry))
+        self.assertEqual(self.history("phone-muted")["recentHistory"], [])
+
+        ais = self.client.get("/ais-state", headers=HEADERS).json
+        self.assertEqual(set(ais), {"ok", "stateCount", "state", "time"})
+        self.assertEqual(ais["stateCount"], 1)
+        self.assertEqual(ais["state"][SHIP_NAME]["shipName"], SHIP_NAME)
+        self.assertEqual(ais["state"][SHIP_NAME]["mmsi"], MMSI)
+        self.assertEqual(ais["state"][SHIP_NAME]["location"], BERTH)
+        self.assertEqual(ais["state"][SHIP_NAME]["sourceTime"], (
+            FIRST_REPORT + timedelta(minutes=5)
+        ).astimezone(UTC).isoformat())
+
+    def test_state_endpoint_uses_the_same_valid_coordinates_and_speed_as_the_judge(self):
+        self.register("phone-enabled")
+        row = {**sample_ais(0), "latitude": BERTH_LAT, "lat": "NaN", "sog": "inf", "speed": 0.1}
+        self.auto_report(row)
+
+        state = self.client.get("/ais-state", headers=HEADERS).json["state"][SHIP_NAME]
+        self.assertEqual((state["lat"], state["lon"], state["speed"]), (BERTH_LAT, BERTH_LON, 0.1))
+        self.assertEqual(state["mmsi"], MMSI)
+
+    def test_turning_off_one_ship_leaves_the_other_ship_enabled_on_the_same_phone(self):
+        other_ship = "SAMPLE WAVE"
+        registered = self.client.post("/register-watch", headers=HEADERS, json={
+            "token": "phone-one", "ships": [SHIP_NAME, other_ship],
+        })
+        self.assertEqual(registered.status_code, 200)
+        self.set_notification("phone-one", False)
+
+        for minute, metres, speed in ((0, 0, 0), (1, 0, 0), (2, 22, 0.3), (3, 37, 0.5)):
+            row = sample_ais(minute, metres, speed=speed)
+            self.fetch.return_value = [row, {**row, "aisVsslNm": other_ship, "aisMmsi": "900000104"}]
+            server.run_v2_auto_cycle()
+
+        self.fcm.assert_called_once()
+        self.assertEqual(self.fcm.call_args.args[3]["shipName"], other_ship)
+        self.assertEqual(self.history("phone-one")["recentHistory"][0]["detectedShips"], [other_ship])
+
+    def test_state_advances_while_muted_and_reenabling_does_not_replay_departure(self):
+        self.register("phone-muted")
+        self.set_notification("phone-muted", False)
+        self.auto_report(sample_ais(0))
+        self.auto_report(sample_ais(1))
+        self.auto_report(sample_ais(2, 22, speed=0.3))
+        self.auto_report(sample_ais(3, 37, speed=0.5))
+        self.set_notification("phone-muted", True)
+        self.auto_report(sample_ais(4, 51, speed=0.5))
+        self.fcm.assert_not_called()
+        self.assertEqual(self.history("phone-muted")["recentHistory"], [])
+
+        self.auto_report(sample_ais(5))
+        self.auto_report(sample_ais(6))
+        self.auto_report(sample_ais(7, 22, speed=0.3))
+        self.auto_report(sample_ais(8, 37, speed=0.5))
+        self.assertEqual(
+            [call.args[3]["eventType"].split(":")[0] for call in self.fcm.call_args_list],
+            ["berth_completed", "departure_detected"],
+        )
+
+    def test_pilot_only_ship_advances_without_watch_or_firebase(self):
+        server.v2_pilot_cache.publish(
+            [{"shipName": "SAMPLE-STAR", "callSign": "-"}], SERVER_TIME.isoformat(),
+        )
+        with patch.object(server, "firebase_ready", False):
+            self.auto_report(sample_ais(0))
+            self.auto_report(sample_ais(1))
+            self.assertEqual(server.motion_tracker.states[MMSI].phase, MotionPhase.BERTHED)
+            self.auto_report(sample_ais(2, 22, speed=0.3))
+            self.auto_report(sample_ais(3, 37, speed=0.5))
+            self.assertEqual(server.motion_tracker.states[MMSI].phase, MotionPhase.DEPARTING)
+        self.assertEqual(self.fetch.call_count, 4)
+        self.fcm.assert_not_called()
+        self.assertEqual(self.history()["recentHistory"], [])
+
+    def test_manual_force_does_not_resend_an_event_from_the_same_observation(self):
+        self.register("phone-enabled")
+        self.auto_report(sample_ais(0))
+        self.auto_report(sample_ais(1))
+        self.auto_report(sample_ais(2, 22, speed=0.3))
+
+        self.fetch.return_value = [sample_ais(3, 37, speed=0.5)]
+        first = self.client.post("/check-ais-once", headers=HEADERS, json={"force": True})
+        repeated = self.client.post("/check-ais-once", headers=HEADERS, json={"force": True})
+        self.assertEqual((first.status_code, repeated.status_code), (200, 200))
+        self.assertEqual((first.json["eventCount"], repeated.json["eventCount"]), (1, 0))
+        self.fcm.assert_called_once()
+        history = self.history("phone-enabled")["recentHistory"]
+        self.assertEqual([row["type"] for row in history], ["check_ais_once_state_change"])
+
+    def test_only_successful_recipients_see_the_event_in_device_history(self):
+        self.register("phone-received")
+        self.register("phone-fcm-error")
+        self.auto_report(sample_ais(0))
+        self.auto_report(sample_ais(1))
+        self.auto_report(sample_ais(2, 22, speed=0.3))
+
+        def fake_send(tokens, *_):
+            self.assertEqual(len(tokens), 1)
+            if tokens[0] == "phone-fcm-error":
+                return {"ok": True, "success": 0, "errors": ["synthetic failure"]}
+            return {"ok": True, "success": 1, "errors": []}
+
+        self.fcm.side_effect = fake_send
+        self.auto_report(sample_ais(3, 37, speed=0.5))
+        self.assertEqual(
+            {call.args[0][0] for call in self.fcm.call_args_list},
+            {"phone-received", "phone-fcm-error"},
+        )
+        self.assertEqual(self.history("phone-received")["historyCount"], 1)
+        self.assertEqual(self.history("phone-fcm-error")["recentHistory"], [])
+        self.assertEqual(self.history()["historyCount"], 1)
+
+    def test_shadow_populates_new_states_with_only_legacy_push_dispatch(self):
+        self.register("phone-enabled")
+        old_event = {"eventType": "status_changed:LEGACY", "title": "old title", "body": "old body"}
+        with patch.object(server, "AIS_MOTION_MODE", "shadow"):
+            self.auto_report(sample_ais(0))
+            with patch.object(server, "detect_ship_events", return_value=[old_event]) as legacy:
+                self.auto_report(sample_ais(1))
+        legacy.assert_called_once()
+        self.fcm.assert_called_once()
+        self.assertEqual(self.fcm.call_args.args[3]["eventType"], "status_changed:LEGACY")
+        self.assertEqual(server.motion_tracker.states[MMSI].phase, MotionPhase.BERTHED)
+
+    def test_port_mis_and_v2_reads_keep_existing_envelopes_in_active_mode(self):
+        portmis_row = {"shipName": SHIP_NAME, "shipMatchKey": "SAMPLESTAR", "portName": "울산"}
+        server.write_json(server.PORTMIS_FILE, {"items": [portmis_row]})
+        server.v2_pilot_cache.publish([{"shipName": SHIP_NAME}], SERVER_TIME.isoformat())
+        self.auto_report(sample_ais(0))
+        v2_ais = self.client.get(f"/v2/ais?q={MMSI}", headers=HEADERS).json
+        pilot = self.client.get("/v2/pilot-forecast", headers=HEADERS).json
+        portmis = self.client.get(f"/portmis/weekly?ship={SHIP_NAME}", headers=HEADERS).json
+        for response in (v2_ais, pilot):
+            self.assertEqual(set(response), {"items", "fetchedAt", "stale", "failedAt"})
+            self.assertEqual(len(response["items"]), 1)
+        self.assertEqual(v2_ais["items"][0]["aisMmsi"], MMSI)
+        self.assertEqual(pilot["items"][0]["shipName"], SHIP_NAME)
+        self.assertTrue(portmis["available"])
+        self.assertEqual(portmis["items"], [portmis_row])
+        self.assertEqual(self.fetch.call_count, 1)

@@ -4,12 +4,17 @@ import os
 import time
 import requests
 import threading
+from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Dict, List
 
 from flask import Flask, jsonify, request
 from flask_cors import CORS
+from berthing_learning import BerthingLearner
+from motion_integration import MotionTracker, MotionUpdate
+from motion_judgment import EventKind
+from motion_storage import FirestoreMotionStore, MotionPersistence, TransitionRecord
 from pilot_alerts_v2 import PilotAlertTracker, validated_pilot_settings
 from v2_feeds import V2FeedCache, ais_observed_at, fetch_pilot_forecast_rows
 
@@ -45,12 +50,17 @@ PORTMIS_BACKUP_FILE = DATA_DIR / "portmis_weekly_last_upload.json"
 AIS_ALERT_COOLDOWN_MINUTES = int(os.environ.get("AIS_ALERT_COOLDOWN_MINUTES", "30"))
 AUTO_CHECK_ENABLED = os.environ.get("AUTO_CHECK_ENABLED", "true").strip().lower() in ("1", "true", "yes", "y", "on")
 AUTO_CHECK_INTERVAL_SECONDS = int(os.environ.get("AUTO_CHECK_INTERVAL_SECONDS", "60"))
+AIS_MOTION_MODE = os.environ.get("AIS_MOTION_MODE", "legacy").strip().lower()
 PILOT_POLL_INTERVAL_SECONDS = max(60, int(os.environ.get("PILOT_POLL_INTERVAL_SECONDS", "60")))
 V2_AIS_SEARCH_LIMIT = 50
 v2_ais_cache = V2FeedCache()
 v2_pilot_cache = V2FeedCache()
 _next_v2_pilot_poll = 0.0
 _v2_pilot_poll_lock = threading.Lock()
+motion_tracker = MotionTracker()
+motion_cycle_lock = threading.Lock()
+berthing_learner = BerthingLearner()
+berthing_lock = threading.Lock()
 
 SERVER_VERSION = "3.2.2-outside-managed-area-suppress"
 SERVER_STARTED_AT = datetime.now(timezone.utc).isoformat()
@@ -631,6 +641,28 @@ def init_firebase() -> None:
         firebase_error = str(exc)
 
 
+def _connect_motion_storage() -> FirestoreMotionStore | None:
+    if not firebase_ready or firebase_admin is None:
+        return None
+    try:
+        admin_app = firebase_admin.get_app()
+    except ValueError:
+        return None
+    from firebase_admin import firestore
+
+    return FirestoreMotionStore(firestore.client(app=admin_app))
+
+
+motion_persistence = MotionPersistence(connect=_connect_motion_storage)
+
+
+def _restore_berthing_samples(checked_at: datetime) -> None:
+    trips = motion_persistence.prepare(motion_tracker, checked_at)
+    if trips:
+        with berthing_lock:
+            berthing_learner.add_trips(trips)
+
+
 def send_fcm_to_tokens(target_tokens: List[str], title: str, body: str, data: Dict[str, str] | None = None) -> Dict[str, Any]:
     global last_alert_sent_at
     if not firebase_ready:
@@ -826,7 +858,16 @@ def collect_v2_pilot_if_due(*, monotonic_now: float | None = None) -> None:
         except Exception:
             v2_pilot_cache.fail(now_iso())
             return
-        snapshot = v2_pilot_cache.publish(items, now_iso())
+        fetched_at = now_iso()
+        if AIS_MOTION_MODE == "active":
+            checked_at = datetime.fromisoformat(fetched_at)
+            with motion_cycle_lock:
+                _restore_berthing_samples(checked_at)
+                with berthing_lock:
+                    berthing_learner.observe_forecast(items, checked_at)
+                    snapshot = v2_pilot_cache.publish(items, fetched_at)
+        else:
+            snapshot = v2_pilot_cache.publish(items, fetched_at)
         try:
             record_pilot_alert_changes(list(snapshot.items), snapshot.fetched_at)
         except Exception as exc:
@@ -865,6 +906,15 @@ def v2_ais():
 def v2_pilot_forecast():
     if not require_api_key():
         return jsonify({"ok": False, "error": "invalid api key"}), 401
+    if AIS_MOTION_MODE == "active":
+        with berthing_lock:
+            snapshot = v2_pilot_cache.snapshot()
+            if snapshot.fetched_at is None:
+                return jsonify(snapshot.response()), 503
+            rows = berthing_learner.with_estimates(
+                snapshot.items, datetime.fromisoformat(snapshot.fetched_at), datetime.now(timezone.utc),
+            )
+        return jsonify(snapshot.response(rows))
     snapshot = v2_pilot_cache.snapshot()
     return jsonify(snapshot.response()), 200 if snapshot.fetched_at is not None else 503
 
@@ -2961,7 +3011,47 @@ def detect_ship_events(ship_name: str, current: Dict[str, Any], previous: Dict[s
     return events
 
 
-def perform_ais_check_once(
+def _ais_report_info(item: Dict[str, Any], *, update: MotionUpdate | None = None) -> Dict[str, Any]:
+    if update is None:
+        lat = pick_float(item, ["lat", "latitude", "la", "vslLat"], 0.0)
+        lon = pick_float(item, ["lot", "lon", "lng", "longitude", "vslLot"], 0.0)
+        mmsi = pick_text(item, ["aisMmsi", "mmsi", "MMSI", "mmsiNo"], "-")
+        speed = pick_float(item, ["sog", "speed", "spd", "knots"], 0.0)
+        location = simple_area_from_lat_lon(lat, lon)
+        source_time = pick_source_time(item)
+    else:
+        lat, lon = update.observation.position
+        mmsi = update.mmsi
+        speed = update.observation.speed_knots
+        location = update.zone.get("selectedZone") or "위치 확인중"
+        source_time = update.state.last_observed_at.isoformat()
+    return {
+        "name": pick_ship_name(item),
+        "mmsi": mmsi,
+        "status": pick_text(item, ["oprtlSttsKr", "oprtlStts", "status", "navStatus", "nvgtStts", "state"], "-"),
+        "speed": speed,
+        "lat": lat,
+        "lon": lon,
+        "location": location,
+        "destination": pick_text(item, ["destination", "dest", "dstn", "etaDest"], "-"),
+        "eta": pick_text(item, ["eta", "etaTime", "arrvTm"], "-"),
+        "sourceTime": source_time,
+    }
+
+
+def _write_recent_ais_state(snapshots: Dict[str, Any]) -> None:
+    now_dt = datetime.now(timezone.utc)
+    recent = {}
+    for name, snapshot in snapshots.items():
+        if not isinstance(snapshot, dict):
+            continue
+        seen_at = parse_iso_time(str(snapshot.get("seenAt", "")))
+        if seen_at is None or (now_dt - seen_at).total_seconds() <= 24 * 3600:
+            recent[name] = snapshot
+    write_json(AIS_SHIP_STATE_FILE, recent)
+
+
+def _perform_legacy_ais_check_once(
     force: bool = False,
     source: str = "manual",
     *,
@@ -3018,20 +3108,7 @@ def perform_ais_check_once(
     for item in ais_list:
         name = pick_ship_name(item)
         if name and name in watched_ships:
-            lat = pick_float(item, ["lat", "latitude", "la", "vslLat"], 0.0)
-            lon = pick_float(item, ["lot", "lon", "lng", "longitude", "vslLot"], 0.0)
-            detected_ships[name] = {
-                "name": name,
-                "mmsi": pick_text(item, ["aisMmsi", "mmsi", "MMSI", "mmsiNo"], "-"),
-                "status": pick_text(item, ["oprtlSttsKr", "oprtlStts", "status", "navStatus", "nvgtStts", "state"], "-"),
-                "speed": pick_float(item, ["sog", "speed", "spd", "knots"], 0.0),
-                "lat": lat,
-                "lon": lon,
-                "location": simple_area_from_lat_lon(lat, lon),
-                "destination": pick_text(item, ["destination", "dest", "dstn", "etaDest"], "-"),
-                "eta": pick_text(item, ["eta", "etaTime", "arrvTm"], "-"),
-                "sourceTime": pick_source_time(item),
-            }
+            detected_ships[name] = _ais_report_info(item)
 
     previous_state = read_json(AIS_SHIP_STATE_FILE, {})
     new_state = dict(previous_state) if isinstance(previous_state, dict) else {}
@@ -3183,16 +3260,7 @@ def perform_ais_check_once(
         new_state[ship_name] = current_snapshot
 
     # 이번 AIS에서 사라진 감시선박도 상태에는 남겨두되, 24시간 이상 오래된 상태는 정리합니다.
-    now_dt = datetime.now(timezone.utc)
-    cleaned_state = {}
-    for ship_name, snapshot in new_state.items():
-        if not isinstance(snapshot, dict):
-            continue
-        seen_at = parse_iso_time(str(snapshot.get("seenAt", "")))
-        if seen_at is None or (now_dt - seen_at).total_seconds() <= 24 * 3600:
-            cleaned_state[ship_name] = snapshot
-
-    write_json(AIS_SHIP_STATE_FILE, cleaned_state)
+    _write_recent_ais_state(new_state)
     if baseline_pending_changed:
         write_json(AIS_BASELINE_FILE, baseline_pending)
 
@@ -3228,6 +3296,231 @@ def perform_ais_check_once(
 
     return result_payload
 
+
+def _motion_notice(update, transition, snapshot):
+    zone = transition.area_id or snapshot["location"]
+    zone_id = normalize_zone_id(zone)
+    codes = {
+        EventKind.OUTER_ARRIVAL: ("ais_first_detected", "AIS 최초 감지", "📍"),
+        EventKind.BERTHED: (f"berth_completed:{zone_id}", facility_action_words(zone)["completed"], "⚓"),
+        EventKind.ANCHORED: (f"anchorage_completed:{zone_id}", "묘지 투묘완료", "⚓"),
+        EventKind.DEPARTURE: ("departure_detected", "출항", "🔔"),
+        EventKind.ANCHORAGE_DEPARTURE: (f"departure_detected:{zone_id}", "묘박지 출발 · AIS 감지", "🔔"),
+        EventKind.FAIRWAY_ENTERED: (f"fairway_entered:{zone_id}", f"{zone} 진입 · 항로 이동", "🧭"),
+    }
+    code, label, icon = codes[transition.kind]
+    if transition.kind is EventKind.OUTER_ARRIVAL and not snapshot["managedArea"]:
+        label += " · 울산항 외곽"
+    event_time = transition.observed_at.isoformat()
+    reference = update.previous.reference_position if update.previous else None
+    reference = reference or update.state.reference_position
+    speed = update.observation.speed_knots
+    speed_label = f"{speed:.1f} kn" if speed is not None else "미확인"
+    evidence = {
+        "previousPhase": update.previous.phase.value if update.previous else None,
+        "phase": update.state.phase.value,
+        "lat": snapshot["lat"],
+        "lon": snapshot["lon"],
+        "speed": speed,
+        "referenceDistanceM": None if reference is None else round(
+            _distance_km(*reference, snapshot["lat"], snapshot["lon"]) * 1000, 1,
+        ),
+    }
+    return {
+        "shipName": update.ship_name,
+        "eventType": code,
+        "title": f"{icon} {update.ship_name} {label}",
+        "body": (
+            f"{update.ship_name} · {label}\n"
+            f"📍 기준 구역: {zone}\n📍 현재 구역: {snapshot['location']}\n"
+            f"⚡ 속도: {speed_label}"
+        ),
+        "eventTime": event_time,
+        "sourceTime": event_time,
+        "createdAt": snapshot["createdAt"],
+        "managedArea": snapshot["managedArea"],
+        "managedAreaReason": snapshot["managedAreaReason"],
+        "managedAreaZone": snapshot["managedAreaZone"],
+        "managedAreaDistanceKm": snapshot["managedAreaDistanceKm"],
+        "motion": evidence,
+    }
+
+
+def _active_motion_check(updates, watch, snapshots, baseline_pending, *, ais_count, source, force, now):
+    watched = {name for item in watch.values() if isinstance(item, dict)
+               for name in unique_ship_list(item.get("ships", []))}
+    detected = list(motion_tracker.matched_watch_names)
+    checked_at = now_iso()
+    result = {
+        "ok": True, "source": source, "watchedCount": len(watched), "aisCount": ais_count,
+        "detectedCount": len(detected), "detectedShips": detected,
+        "eventCount": 0, "events": [], "sentShips": [], "skippedShips": [],
+        "outsideManagedAreaSkippedCount": 0, "outsideManagedAreaSkippedShips": [],
+        "baselineSkippedCount": 0, "baselineSkippedShips": [],
+        "baselinePendingCount": 0, "force": force, "cooldownMinutes": AIS_ALERT_COOLDOWN_MINUTES,
+        "errors": [], "createdAt": checked_at, "sentAt": checked_at, "time": checked_at,
+    }
+    if not firebase_ready:
+        result.update(ok=False, error="firebase not ready", firebaseError=firebase_error)
+    elif not watched:
+        result.update(
+            idle=True, error="no watched ships",
+            message="감시 선박이 없습니다. 앱에서 추적 선박을 서버와 다시 동기화해야 합니다.",
+        )
+
+    history = []
+    remaining_pending = {name: value for name, value in baseline_pending.items() if name in watched}
+    for checkpoint in motion_tracker.signal_losses:
+        motion_persistence.checkpoint(
+            checkpoint.identity, checkpoint.state, checkpoint.names, checkpoint.call_signs, now,
+            promoted_from=checkpoint.promoted_from,
+        )
+    for update in updates:
+        snapshot = None
+        if update.watch_names:
+            snapshot = build_ship_snapshot(update.ship_name, _ais_report_info(update.raw, update=update))
+            for name in update.watch_names:
+                snapshots[name] = {**snapshot, "shipName": name}
+                remaining_pending.pop(name, None)
+            if update.baseline:
+                result["baselineSkippedShips"].append({
+                    "shipName": update.ship_name, "reason": "initial baseline saved without push",
+                    "location": snapshot["location"], "flowStage": snapshot["flowStage"],
+                    "flowLabel": snapshot["flowLabel"],
+                })
+        if not update.recipient_tokens and update.muted_device_count:
+            result["skippedShips"].append({
+                "shipName": update.ship_name, "eventType": "notification_off",
+                "reason": "all watchers muted this ship", "mutedDeviceCount": update.muted_device_count,
+            })
+        if not update.events and (
+            update.promoted_from or (update.previous is not None and update.previous.phase != update.state.phase)
+        ):
+            # Keep a confirmed quiet berth/anchor, but discard a provisional first baseline.
+            _checkpoint_motion(update, now)
+
+        for transition in update.events:
+            record = TransitionRecord.for_event(update.identity, transition, "not_sent")
+            if motion_persistence.has_transition(update.identity, record.id):
+                continue
+            if snapshot is None or not firebase_ready or not update.recipient_tokens:
+                _checkpoint_motion(update, now, record)
+                continue
+            event = _motion_notice(update, transition, snapshot)
+            if should_suppress_outside_managed_area_event(snapshot, event["eventType"]):
+                skipped = {**event, "reason": "outside_managed_area"}
+                result["skippedShips"].append(skipped)
+                result["outsideManagedAreaSkippedShips"].append(skipped)
+                _checkpoint_motion(update, now, record)
+                continue
+            # Reserve the transition before FCM. An interrupted attempt must not be replayed.
+            _checkpoint_motion(update, now, replace(record, delivery="sending"))
+            sent_at = now_iso()
+            event["sentAt"] = sent_at
+            data = {
+                **{key: str(event[key]) for key in (
+                    "shipName", "eventType", "eventTime", "sourceTime", "createdAt", "sentAt",
+                )},
+                **{key: str(snapshot[key]) for key in (
+                    "status", "speed", "location", "zoneType", "flowStage", "flowLabel",
+                    "managedAreaReason", "managedAreaZone", "managedAreaDistanceKm",
+                )},
+                "source": "ulsan_ais_fcm_server",
+                "managedArea": str(snapshot["managedArea"]).lower(),
+            }
+            delivered = []
+            for token in update.recipient_tokens:
+                delivery = send_fcm_to_tokens([token], event["title"], event["body"], data)
+                if delivery["success"] > 0:
+                    delivered.append(token)
+                elif len(result["errors"]) < 5:
+                    result["errors"].append("FCM send failed")
+            event["success"] = len(delivered)
+            result["events"].append(event)
+            if delivered:
+                sent = {key: event[key] for key in ("shipName", "eventType", "eventTime", "sentAt")}
+                result["sentShips"].append(sent)
+                history.append((event, sent, delivered))
+            _checkpoint_motion(update, now, replace(record, delivery="sent" if delivered else "unconfirmed"))
+
+    motion_persistence.flush(now)
+    _write_recent_ais_state(snapshots)
+    if remaining_pending != baseline_pending:
+        write_json(AIS_BASELINE_FILE, remaining_pending)
+    result["eventCount"] = len(result["events"])
+    result["baselineSkippedCount"] = len(result["baselineSkippedShips"])
+    result["baselinePendingCount"] = len(remaining_pending)
+    outside_skips = result["outsideManagedAreaSkippedShips"]
+    result["outsideManagedAreaSkippedCount"] = len(outside_skips)
+    result["outsideManagedAreaSkippedShips"] = outside_skips[:50]
+    history_type = "check_ais_state_change" if source == "auto" else "check_ais_once_state_change"
+    append_event_history([{
+        **result, "type": history_type,
+        "time": event["eventTime"], "sentAt": event["sentAt"], "createdAt": event["createdAt"],
+        "detectedCount": 1, "detectedShips": [event["shipName"]],
+        "eventCount": 1, "events": [event], "sentShips": [sent], "recipientTokens": delivered,
+        "skippedShips": [], "outsideManagedAreaSkippedCount": 0, "outsideManagedAreaSkippedShips": [],
+        "baselineSkippedCount": 0, "baselineSkippedShips": [], "errors": [],
+    } for event, sent, delivered in history])
+    return result
+
+
+def _checkpoint_motion(update: MotionUpdate, now: datetime, transition: TransitionRecord | None = None) -> None:
+    motion_persistence.checkpoint(
+        update.identity, update.state, update.names, update.call_signs, now,
+        transitions=(transition,) if transition is not None else (), promoted_from=update.promoted_from,
+    )
+
+
+def perform_ais_check_once(
+    force: bool = False, source: str = "manual", *, ais_list: List[Dict[str, Any]] | None = None,
+) -> Dict[str, Any]:
+    if AIS_MOTION_MODE not in ("shadow", "active"):
+        return _perform_legacy_ais_check_once(force=force, source=source, ais_list=ais_list)
+
+    with motion_cycle_lock:
+        now = datetime.now(timezone.utc)
+        if AIS_MOTION_MODE == "active":
+            _restore_berthing_samples(now)
+        if ais_list is None:
+            try:
+                ais_list = fetch_upa_ais_list(strict=True)
+            except Exception as exc:
+                return {
+                    "ok": False, "error": "ais fetch failed", "detail": str(exc),
+                    "source": source, "time": now_iso(),
+                }
+        with watch_lock:
+            watch = read_json(WATCH_FILE, {})
+        snapshots = read_json(AIS_SHIP_STATE_FILE, {})
+        pending = read_json(AIS_BASELINE_FILE, {})
+        watch = watch if isinstance(watch, dict) else {}
+        snapshots = snapshots if isinstance(snapshots, dict) else {}
+        pending = pending if isinstance(pending, dict) else {}
+        pilot_rows = v2_pilot_cache.snapshot().items
+        if AIS_MOTION_MODE == "active":
+            with berthing_lock:
+                pilot_rows = (*pilot_rows, *berthing_learner.pending_rows(now))
+        updates = motion_tracker.observe(
+            ais_list, pilot_rows, watch, now,
+            resolve_zone=resolve_zone_decision, quiet_names=set(snapshots).union(pending),
+        )
+        if AIS_MOTION_MODE == "active":
+            result = _active_motion_check(
+                updates, watch, snapshots, pending, ais_count=len(ais_list), source=source, force=force, now=now,
+            )
+            with berthing_lock:
+                learned = [trip for update in updates if (trip := berthing_learner.observe_berthing(update))]
+            for trip in learned:
+                motion_persistence.remember_trip(trip, now)
+            return result
+        for update in updates:
+            for event in update.events:
+                print(f"AIS MOTION SHADOW: {update.ship_name} {event.kind.value} "
+                      f"{event.observed_at.isoformat()} {event.area_id or ''}")
+        return _perform_legacy_ais_check_once(force=force, source=source, ais_list=ais_list)
+
+
 @app.post("/check-ais-once")
 def check_ais_once():
     if not require_api_key():
@@ -3254,6 +3547,7 @@ def auto_check_status():
 
 
 def run_v2_auto_cycle() -> Dict[str, Any]:
+    pilot_collected = False
     try:
         # One provider read feeds both the API and the existing AIS alert path.
         items = collect_v2_ais()
@@ -3266,9 +3560,13 @@ def run_v2_auto_cycle() -> Dict[str, Any]:
             "time": now_iso(),
         }
     else:
+        if AIS_MOTION_MODE in ("shadow", "active"):
+            pilot_collected = True
+            collect_v2_pilot_if_due()
         return perform_ais_check_once(force=False, source="auto", ais_list=items)
     finally:
-        collect_v2_pilot_if_due()
+        if not pilot_collected:
+            collect_v2_pilot_if_due()
 
 
 def auto_checker_loop() -> None:
@@ -3655,21 +3953,34 @@ def ais_state():
 
 
 def visible_history_for_device(history: Any, token: str) -> List[Dict[str, Any]]:
-    """도선 알림 기록은 그 알림을 받은 기기에만 보인다. 기기 토큰은 응답에서 지운다.
-    토큰 없이 조회하는 3.2.2 앱에는 도선 알림 기록이 나오지 않는다."""
+    """수신 기기별 이력을 만들고, 3.2.2의 토큰 없는 AIS 이력 조회를 유지한다."""
     if not isinstance(history, list):
         return []
+
+    def redact_recipients(value: Any) -> Any:
+        if isinstance(value, dict):
+            return {key: redact_recipients(item) for key, item in value.items() if key != "recipientTokens"}
+        if isinstance(value, list):
+            return [redact_recipients(item) for item in value]
+        return value
+
     token = token.strip()
     visible = []
     for entry in history:
         if not isinstance(entry, dict):
             continue
+        entry_type = entry.get("type")
         recipients = entry.get("recipientTokens")
-        if entry.get("type") == "pilot_forecast_changed" and not (
-            token and isinstance(recipients, list) and token in recipients
+        scoped_ais = (
+            bool(token)
+            and entry_type in ("check_ais_state_change", "check_ais_once_state_change")
+            and "recipientTokens" in entry
+        )
+        if (entry_type == "pilot_forecast_changed" or scoped_ais) and (
+            not isinstance(recipients, list) or not token or token not in recipients
         ):
             continue
-        visible.append({key: value for key, value in entry.items() if key != "recipientTokens"})
+        visible.append(redact_recipients(entry))
     return visible
 
 
