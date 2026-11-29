@@ -1,0 +1,175 @@
+import importlib
+import os
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+
+with tempfile.TemporaryDirectory() as data_dir, patch.dict(
+    os.environ,
+    {"AUTO_CHECK_ENABLED": "false", "DATA_DIR": data_dir},
+):
+    service = importlib.import_module("app")
+
+
+SAMPLE_AIS = [
+    {
+        "aisVsslNm": "STENA TEST",
+        "aisMmsi": "900000103",
+        "lat": 35.48,
+        "lot": 129.37,
+        "positionTime": "2026-11-29T11:05:00+09:00",
+    },
+    {
+        "aisVsslNm": "ANOTHER SHIP",
+        "aisMmsi": "900000104",
+        "lat": 35.46,
+        "lot": 129.36,
+        "lastUpdated": "2026-11-29T11:05:00+09:00",
+    },
+]
+NOW = "2026-11-29T02:05:30+00:00"
+LATER = "2026-11-29T02:06:30+00:00"
+KEY = {"X-API-Key": "local-test-key"}
+
+
+def pilot_html(ship_name="STENA TEST"):
+    columns = [""] * 20
+    columns[0], columns[1], columns[3], columns[4] = "1", "P.O.B", "11:00", ship_name
+    columns[10], columns[11], columns[19] = "P/S", "SOIL#2", "Oil &amp; gas"
+    return "<table><tr>" + "".join(f"<td>{cell}</td>" for cell in columns) + "</tr></table>"
+
+
+def remote_response(html):
+    response = Mock()
+    response.content = html.encode("utf-8")
+    return response
+
+
+class V2FeedTests(unittest.TestCase):
+    def setUp(self):
+        self.client = service.app.test_client()
+        self.enterContext(patch.object(service, "SERVER_API_KEY", KEY["X-API-Key"]))
+        self.enterContext(patch.object(service, "init_firebase"))
+        self.enterContext(patch.object(service, "ensure_auto_checker_running"))
+        self.enterContext(patch.object(service, "firebase_ready", False))
+        self.enterContext(patch.object(service, "v2_ais_cache", service.V2FeedCache()))
+        self.enterContext(patch.object(service, "v2_pilot_cache", service.V2FeedCache()))
+        self.enterContext(patch.object(service, "_next_v2_pilot_poll", 0.0))
+        self.enterContext(patch.object(service, "PILOT_POLL_INTERVAL_SECONDS", 60))
+
+    def get(self, path, **query):
+        return self.client.get(path, headers=KEY, query_string=query)
+
+    def test_routes_require_key_and_return_503_before_first_sample(self):
+        for path in ("/v2/ais", "/v2/pilot-forecast"):
+            self.assertEqual(self.client.get(path).status_code, 401)
+            empty = self.get(path)
+            self.assertEqual(empty.status_code, 503)
+            self.assertIsNone(empty.json["fetchedAt"])
+        legacy = self.get("/ais-state")
+        self.assertEqual(legacy.status_code, 200)
+        self.assertEqual(set(legacy.json), {"ok", "stateCount", "state", "time"})
+
+    def test_ais_cache_serves_tracked_names_and_search_without_upstream_requests(self):
+        with patch.object(service, "fetch_upa_ais_list", return_value=SAMPLE_AIS) as fetch:
+            with patch.object(service, "now_iso", return_value=NOW):
+                service.collect_v2_ais()
+            tracked = self.get("/v2/ais", ships="stena-test")
+            self.assertEqual(tracked.status_code, 200)
+            self.assertEqual(tracked.json["fetchedAt"], NOW)
+            self.assertEqual(tracked.json["items"], [
+                {**SAMPLE_AIS[0], "observedAt": "2026-11-29T02:05:00+00:00"}
+            ])
+            for query in ("900000104", "other ship"):
+                result = self.get("/v2/ais", q=query).json["items"]
+                self.assertEqual(result, [{**SAMPLE_AIS[1], "observedAt": None}])
+            self.assertEqual(self.get("/v2/ais").json["items"], [])
+            self.assertEqual(fetch.call_count, 1)
+
+    def test_ais_failure_keeps_last_sample_separate_from_failed_at(self):
+        with patch.object(service, "fetch_upa_ais_list", side_effect=[SAMPLE_AIS, OSError("offline"), []]):
+            with patch.object(service, "now_iso", side_effect=[NOW, LATER, LATER]):
+                service.collect_v2_ais()
+                with self.assertRaises(OSError):
+                    service.collect_v2_ais()
+                stale = self.get("/v2/ais", q="STENA").json
+                self.assertEqual(stale["fetchedAt"], NOW)
+                self.assertEqual(stale["failedAt"], LATER)
+                self.assertTrue(stale["stale"])
+                self.assertEqual(len(stale["items"]), 1)
+                service.collect_v2_ais()
+        recovered = self.get("/v2/ais", q="STENA").json
+        self.assertEqual(recovered, {"items": [], "stale": False, "fetchedAt": LATER, "failedAt": None})
+
+    def test_ais_error_document_is_not_a_successful_empty_fetch(self):
+        response = Mock()
+        response.json.return_value = {"error": "upstream unavailable"}
+        with patch.object(service.requests, "post", return_value=response):
+            with self.assertRaises(ValueError):
+                service.collect_v2_ais()
+        self.assertEqual(self.get("/v2/ais", q="STENA").status_code, 503)
+
+    def test_pilot_poll_combines_two_days_and_does_not_publish_partial_coverage(self):
+        with patch.object(service, "record_pilot_alert_changes", create=True) as alert:
+            with patch.object(service.requests, "post", side_effect=[
+                remote_response(pilot_html()),
+                remote_response(pilot_html("TOMORROW TEST")),
+                remote_response(pilot_html("NEW VALUE")),
+                remote_response("<html>invalid login response</html>"),
+            ]) as post:
+                with patch.object(service, "now_iso", side_effect=[NOW, LATER]):
+                    service.collect_v2_pilot_if_due(monotonic_now=100.0)
+                    service.collect_v2_pilot_if_due(monotonic_now=101.0)
+                    fresh = self.get("/v2/pilot-forecast").json
+                    self.assertEqual(len(post.call_args_list), 2)
+                    self.assertEqual(post.call_args_list[1].args[0].rsplit("/", 1)[-1], "get_cz_or_assign_s02.php")
+                    service.collect_v2_pilot_if_due(monotonic_now=1_000.0)
+        self.assertEqual(fresh["fetchedAt"], NOW)
+        self.assertEqual(fresh["items"][0], {
+            "dayLabel": "오늘",
+            "shipName": "STENA TEST",
+            "time": "11:00",
+            "status": "P.O.B",
+            "from": "P/S",
+            "to": "SOIL#2",
+            "callSign": "-",
+            "loa": "-",
+            "remarks": "Oil & gas",
+        })
+        self.assertEqual(fresh["items"][1]["dayLabel"], "내일")
+        self.assertEqual(self.get("/v2/pilot-forecast").json, {**fresh, "stale": True, "failedAt": LATER})
+        alert.assert_called_once()
+
+    def test_explicit_empty_forecast_board_is_a_successful_snapshot(self):
+        empty_board = "<tr><td colspan='20'>조회된 자료가 없습니다.</td></tr>"
+        with patch.object(service.requests, "post", side_effect=[
+            remote_response(empty_board),
+            remote_response(pilot_html("TOMORROW TEST")),
+        ]):
+            with patch.object(service, "record_pilot_alert_changes", create=True) as alert:
+                service.collect_v2_pilot_if_due(monotonic_now=100.0)
+        forecast = self.get("/v2/pilot-forecast")
+        self.assertEqual(forecast.status_code, 200)
+        self.assertEqual([row["dayLabel"] for row in forecast.json["items"]], ["내일"])
+        alert.assert_called_once()
+
+    def test_unknown_or_invalid_ais_observation_time_remains_null(self):
+        for raw in ("2026-11-29 11:00:00", "0001-01-01T00:00:00+09:00", "11:00"):
+            self.assertIsNone(service.ais_observed_at({"positionTime": raw, "lastUpdated": NOW}))
+
+    def test_auto_cycle_collects_even_without_firebase_and_reuses_the_ais_read(self):
+        with patch.object(service, "fetch_upa_ais_list", return_value=SAMPLE_AIS) as fetch:
+            with patch.object(service, "collect_v2_pilot_if_due") as collect_pilot:
+                no_firebase = service.run_v2_auto_cycle()
+                self.assertEqual(no_firebase["error"], "firebase not ready")
+                self.assertEqual(self.get("/v2/ais", q="stena").status_code, 200)
+                with patch.object(service, "perform_ais_check_once") as prior_alert:
+                    service.run_v2_auto_cycle()
+                    self.assertEqual(prior_alert.call_args.kwargs["ais_list"], SAMPLE_AIS)
+                self.assertEqual(fetch.call_count, 2)
+                self.assertEqual(collect_pilot.call_count, 2)
+
+
+if __name__ == "__main__":
+    unittest.main()

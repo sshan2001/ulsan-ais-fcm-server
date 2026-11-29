@@ -1,0 +1,252 @@
+"""Change detection and message format shared by the Task 6 pilot feed."""
+
+import re
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from threading import Lock
+
+
+_KST = timezone(timedelta(hours=9))
+_STATUS_NAMES = {
+    "badWeather": "BAD WEATHER",
+    "denseFog": "DENSE FOG",
+    "reConfirm": "RE-CONFIRM",
+    "processing": "PROCESSING",
+    "pob": "P.O.B",
+    "urgent": "URGENT",
+}
+
+
+def validated_pilot_settings(value):
+    if not isinstance(value, dict):
+        return None
+    enabled = value.get("enabled")
+    notify_new = value.get("notifyNew")
+    disabled = value.get("disabledStatuses")
+    if not isinstance(enabled, bool) or not isinstance(notify_new, bool):
+        return None
+    if not isinstance(disabled, list) or any(
+        not isinstance(status, str) or (status not in _STATUS_NAMES and status != "none")
+        for status in disabled
+    ):
+        return None
+    return {"enabled": enabled, "notifyNew": notify_new, "disabledStatuses": list(dict.fromkeys(disabled))}
+
+
+def _text(row, key):
+    value = row.get(key)
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _pilot_status(raw):
+    upper = raw.upper()
+    if "P.O.B" in upper or upper == "POB":
+        kind = "pob"
+    elif "PROCESS" in upper:
+        kind = "processing"
+    elif "DENSE" in upper or "FOG" in upper:
+        kind = "denseFog"
+    elif "BAD" in upper or "WEATHER" in upper:
+        kind = "badWeather"
+    elif any(alias in upper for alias in ("RE-CONFIRM", "RECONFIRM", "RE CONFIRM")):
+        kind = "reConfirm"
+    elif "URGENT" in upper:
+        kind = "urgent"
+    else:
+        kind = "none"
+    return kind, _STATUS_NAMES.get(kind, raw or "도선예정")
+
+
+# The display names and berth aliases follow mobile-app's Task 5 berth mapping.
+_BERTHS = {
+    "YMP": ("본항", "염포부두"),
+    "UTT": ("본항", "UTT부두"),
+    "SK": ("본항", "SK부두"),
+    "LPG": ("본항", "가스부두"),
+    "COAL": ("본항", "석탄부두"),
+    "HCP": ("본항", "현대자동차부두"),
+    "HMD": ("본항", "현대미포부두"),
+    "YDP": ("본항", "용잠부두"),
+    "YJ": ("본항", "용잠부두"),
+    "GRAIN": ("본항", "양곡부두"),
+    "YG": ("본항", "양곡부두"),
+    "AUTO": ("본항", "자동차부두"),
+    "CAR": ("본항", "자동차부두"),
+    "OTK": ("온산", "OTK부두"),
+    "OTK1": ("온산", "OTK1부두"),
+    "OTK2": ("온산", "OTK2부두"),
+    "SOIL": ("온산", "S-Oil부두"),
+    "SOILA": ("온산", "S-Oil부두"),
+    "SOILF": ("온산", "S-Oil부두"),
+    "S-OIL": ("온산", "S-Oil부두"),
+    "S.OIL": ("온산", "S-Oil부두"),
+    "JSTT": ("온산", "정일스톨트부두"),
+    "JST": ("온산", "정일스톨트부두"),
+    "OP": ("온산", "온산부두"),
+    "OS": ("온산", "온산부두"),
+    "ONSAN": ("온산", "온산부두"),
+    "DHP": ("온산", "대한유화부두"),
+    "DAEHAN": ("온산", "대한유화부두"),
+    "DP": ("온산", "달포부두"),
+    "UNCT": ("신항", "신항컨부두"),
+    "KET": ("신항", "KET부두"),
+    "SP": ("신항", "남신항부두"),
+    "YY": ("신항", "용연부두"),
+    "LS": ("신항", "LS MNM 신항부두"),
+    "LSMNM": ("신항", "LS MNM 신항부두"),
+    "KCTC": ("신항", "대한통운신항부두"),
+    "CJ": ("신항", "대한통운신항부두"),
+    "MIPO": ("미포", "미포부두"),
+    "MP": ("미포", "미포부두"),
+}
+_REGIONAL_BERTH = re.compile(r"[A-Z]+(?:[-.][A-Z]+)*(?:[1-9]\d*)?(?:#[1-9]\d*(?:-[1-9]\d*)?)?")
+_DASHES = str.maketrans({"－": "-", "–": "-", "—": "-"})
+_BUOYS = {"SKB": "SK 부이", "SK-B": "SK 부이", "SOIL-BY": "S-Oil 부이"}
+
+
+def _destination(raw):
+    code = re.sub(r"\s+", "", raw.upper())
+    code = re.sub(r"NO\.?(?=\d+$)", "", code, count=1).translate(_DASHES)
+    if code in {"P/S", "PS", "P.S", "P.S."}:
+        return "외항", "도선점(P/S)", False
+    if re.fullmatch(r"(?:M-?[1-7]|E-?[1-3])", code):
+        return "외항", f"{code.replace('-', '')} 묘박지", False
+    if code in _BUOYS:
+        return "외항", _BUOYS[code], False
+    if code in {"SP#9", "SP#9(UTK)"}:
+        return "신항", "UTK 신항부두", True
+    utk = re.fullmatch(r"UTK#?([12])", code)
+    if utk:
+        return "온산", f"UTK부두 {utk[1]}번석", True
+    match = re.fullmatch(r"([A-Z0-9.-]+)#([1-9]\d*(?:-[1-9]\d*)?)", code)
+    base, number = match.groups() if match else (code, "")
+    if base in _BERTHS:
+        region, name = _BERTHS[base]
+    elif re.fullmatch(r"SK\d+", base):
+        region, name, number = "본항", f"{base}부두", ""
+    elif base == "P" and number:
+        region = "본항" if re.fullmatch(r"P#[1-9]\d*", code) else "기타"
+        return region, f"울산본항 {number}번선석", True
+    else:
+        alias = re.fullmatch(r"([A-Z.-]+)(\d+)", base)
+        if not alias or alias[1] not in _BERTHS:
+            return "기타", raw or "-", False
+        region, name = _BERTHS[alias[1]]
+        number = alias[2]
+    if not _REGIONAL_BERTH.fullmatch(code):
+        region = "기타"
+    return region, f"{name} {number}번석" if number else name, True
+
+
+def _estimated_berth_time(clock):
+    match = re.fullmatch(r"(\d{1,2}):(\d{2})", clock)
+    if not match:
+        return ""
+    hour, minute = (int(part) for part in match.groups())
+    if hour >= 24 or minute >= 60:
+        return ""
+    return f" 접안 예상 {(hour + 1) % 24:02d}:{minute:02d}"
+
+
+def pilot_message(row):
+    region, place, is_berth = _destination(_text(row, "to"))
+    _, status = _pilot_status(_text(row, "status"))
+    ship = _text(row, "shipName")
+    clock = _text(row, "time")
+    day = _text(row, "dayLabel")
+    if not clock or clock == "-":
+        schedule = "도선 시각 미정"
+    else:
+        schedule = f"도선 {clock}" if not day or day == "오늘" else f"도선 {clock} ({day})"
+    eta = _estimated_berth_time(clock) if is_berth else ""
+    return f"[{region}] {ship} · {status} · {schedule} → {place}{eta}"
+
+
+def _ship_key(value):
+    return re.sub(r"[^A-Z0-9가-힣]", "", value.upper()) if isinstance(value, str) else ""
+
+
+def _schedule_key(row, checked_at):
+    _, status = _pilot_status(_text(row, "status"))
+    clock = _text(row, "time")
+    day = _text(row, "dayLabel")
+    if day in {"오늘", "내일"}:
+        date = checked_at.astimezone(_KST).date() + timedelta(days=day == "내일")
+        day = date.isoformat()
+    return (status.upper(), clock.zfill(5) if clock and clock != "-" else "", day)
+
+
+@dataclass
+class PilotAlert:
+    tokens: list[str]
+    ship_name: str
+    body: str
+
+
+class PilotAlertTracker:
+    """Compare complete snapshots, warming new subscriptions before sending."""
+
+    def __init__(self):
+        self._lock = Lock()
+        self._checked_at = None
+        self._previous = {}
+        self._subscriptions = set()
+
+    def observe(self, rows, fetched_at, watch):
+        checked_at = datetime.fromisoformat(fetched_at.replace("Z", "+00:00"))
+        if checked_at.tzinfo is None:
+            raise ValueError("pilot snapshot timestamp requires a timezone")
+
+        forecasts = {}
+        for row in rows:
+            key = _ship_key(row.get("shipName"))
+            if key:
+                forecasts.setdefault(key, row)
+
+        recipients = {}
+        subscriptions = set()
+        for token, record in watch.items():
+            if not isinstance(record, dict):
+                continue
+            settings = validated_pilot_settings(record.get("pilotAlertSettings"))
+            ships = record.get("ships")
+            if settings is None or not isinstance(ships, list):
+                continue
+            excluded = record.get("notificationOffShips", [])
+            muted = {_ship_key(name) for name in excluded} if isinstance(excluded, list) else set()
+            for key in dict.fromkeys(_ship_key(name) for name in ships):
+                if not key:
+                    continue
+                subscriptions.add((token, key))
+                tokens = recipients.setdefault(key, {})
+                if settings["enabled"] and key not in muted:
+                    tokens[token] = settings
+
+        with self._lock:
+            if self._checked_at is not None and checked_at <= self._checked_at:
+                return []
+            events = []
+            next_snapshot = {}
+            for key, candidates in recipients.items():
+                previous = self._previous.get(key)
+                row = forecasts.get(key)
+                # Absence in a later snapshot does not erase already-seen forecasts.
+                current = _schedule_key(row, checked_at) if row is not None else previous
+                next_snapshot[key] = current
+                if row is None or current == previous:
+                    continue
+
+                kind, _ = _pilot_status(_text(row, "status"))
+                targets = [
+                    token for token, settings in candidates.items()
+                    if (token, key) in self._subscriptions
+                    and (previous is not None or settings["notifyNew"])
+                    and kind not in settings["disabledStatuses"]
+                ]
+                if targets:
+                    events.append(PilotAlert(targets, _text(row, "shipName"), pilot_message(row)))
+
+            self._checked_at = checked_at
+            self._previous = next_snapshot
+            self._subscriptions = subscriptions
+            return events

@@ -10,6 +10,8 @@ from typing import Any, Dict, List
 
 from flask import Flask, jsonify, request
 from flask_cors import CORS
+from pilot_alerts_v2 import PilotAlertTracker, validated_pilot_settings
+from v2_feeds import V2FeedCache, ais_observed_at, fetch_pilot_forecast_rows
 
 try:
     import firebase_admin
@@ -43,6 +45,12 @@ PORTMIS_BACKUP_FILE = DATA_DIR / "portmis_weekly_last_upload.json"
 AIS_ALERT_COOLDOWN_MINUTES = int(os.environ.get("AIS_ALERT_COOLDOWN_MINUTES", "30"))
 AUTO_CHECK_ENABLED = os.environ.get("AUTO_CHECK_ENABLED", "true").strip().lower() in ("1", "true", "yes", "y", "on")
 AUTO_CHECK_INTERVAL_SECONDS = int(os.environ.get("AUTO_CHECK_INTERVAL_SECONDS", "60"))
+PILOT_POLL_INTERVAL_SECONDS = max(60, int(os.environ.get("PILOT_POLL_INTERVAL_SECONDS", "60")))
+V2_AIS_SEARCH_LIMIT = 50
+v2_ais_cache = V2FeedCache()
+v2_pilot_cache = V2FeedCache()
+_next_v2_pilot_poll = 0.0
+_v2_pilot_poll_lock = threading.Lock()
 
 SERVER_VERSION = "3.2.2-outside-managed-area-suppress"
 SERVER_STARTED_AT = datetime.now(timezone.utc).isoformat()
@@ -81,6 +89,7 @@ firebase_error = ""
 auto_checker_started = False
 auto_checker_pid = 0
 auto_checker_thread = None
+auto_checker_start_lock = threading.Lock()
 auto_checker_last_run = ""
 auto_checker_last_started = ""
 auto_checker_last_completed = ""
@@ -97,6 +106,9 @@ last_sent_count = 0
 last_watched_count = 0
 last_check_duration_ms = 0
 health_lock = threading.Lock()
+watch_lock = threading.Lock()
+event_history_lock = threading.Lock()
+pilot_alert_tracker = PilotAlertTracker()
 
 
 def now_iso() -> str:
@@ -121,6 +133,16 @@ def read_json(path: Path, fallback: Any) -> Any:
 
 def write_json(path: Path, data: Any) -> None:
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+
+def append_event_history(entries: List[Dict[str, Any]]) -> None:
+    if not entries:
+        return
+    with event_history_lock:
+        history = read_json(EVENT_FILE, [])
+        if not isinstance(history, list):
+            history = []
+        write_json(EVENT_FILE, (entries + history)[:200])
 
 
 def parse_iso_time(value: str):
@@ -677,7 +699,37 @@ def notification_disabled_tokens_for_ship(ship_name: str) -> List[str]:
     return result
 
 
-def fetch_upa_ais_list() -> List[Dict[str, Any]]:
+def record_pilot_alert_changes(rows: List[Dict[str, Any]], fetched_at: str) -> None:
+    with watch_lock:
+        watch = read_json(WATCH_FILE, {})
+    alerts = pilot_alert_tracker.observe(rows, fetched_at, watch if isinstance(watch, dict) else {})
+    entries = []
+    for alert in alerts:
+        event_type = "pilot_forecast_changed"
+        title = "도선예보 변경"
+        sent_at = now_iso()
+        result = send_fcm_to_tokens(alert.tokens, title, alert.body, {
+            "source": "ulsan_ais_fcm_server",
+            "eventType": event_type,
+            "shipName": alert.ship_name,
+            "eventTime": fetched_at,
+            "sentAt": sent_at,
+        })
+        if result["success"] > 0:
+            entries.append({
+                "type": event_type,
+                "shipName": alert.ship_name,
+                "title": title,
+                "body": alert.body,
+                "eventTime": fetched_at,
+                "time": fetched_at,
+                "sentAt": sent_at,
+                "success": result["success"],
+            })
+    append_event_history(entries)
+
+
+def fetch_upa_ais_list(*, strict: bool = False) -> List[Dict[str, Any]]:
     url = "https://www.upa.or.kr/abs/cmm/init/getAisListOnTheMap.do"
     headers = {
         "User-Agent": "Mozilla/5.0",
@@ -698,21 +750,19 @@ def fetch_upa_ais_list() -> List[Dict[str, Any]]:
     response.raise_for_status()
     decoded = response.json()
 
-    if isinstance(decoded, list):
-        return [item for item in decoded if isinstance(item, dict)]
-
     if isinstance(decoded, dict):
-        raw_list = (
-            decoded.get("vsslList")
-            or decoded.get("ships")
-            or decoded.get("data")
-            or decoded.get("items")
-            or decoded.get("vessels")
-            or []
-        )
-        if isinstance(raw_list, list):
-            return [item for item in raw_list if isinstance(item, dict)]
-
+        values = [decoded.get(key) for key in ("vsslList", "ships", "data", "items", "vessels")]
+        if strict:
+            decoded = next((value for value in values if isinstance(value, list)), None)
+        else:
+            decoded = next((value for value in values if value), [])
+    if isinstance(decoded, list):
+        items = [item for item in decoded if isinstance(item, dict)]
+        if strict and len(items) != len(decoded):
+            raise ValueError("UPA AIS response contains an invalid vessel record")
+        return items
+    if strict:
+        raise ValueError("UPA AIS response does not contain a vessel list")
     return []
 
 
@@ -746,6 +796,75 @@ def pick_float(item: Dict[str, Any], keys: List[str], default: float = 0.0) -> f
         except Exception:
             continue
     return default
+
+
+def collect_v2_ais() -> List[Dict[str, Any]]:
+    try:
+        items = fetch_upa_ais_list(strict=True)
+        cache_items = [{**item, "observedAt": ais_observed_at(item)} for item in items]
+    except Exception:
+        v2_ais_cache.fail(now_iso())
+        raise
+    v2_ais_cache.publish(cache_items, now_iso())
+    return items
+
+
+def collect_v2_pilot_if_due(*, monotonic_now: float | None = None) -> None:
+    global _next_v2_pilot_poll
+
+    if not _v2_pilot_poll_lock.acquire(blocking=False):
+        return
+    try:
+        now = time.monotonic() if monotonic_now is None else monotonic_now
+        if now < _next_v2_pilot_poll:
+            return
+        _next_v2_pilot_poll = now + PILOT_POLL_INTERVAL_SECONDS
+        try:
+            items = fetch_pilot_forecast_rows(requests.post, normalize_ship_match_key)
+        except Exception:
+            v2_pilot_cache.fail(now_iso())
+            return
+        snapshot = v2_pilot_cache.publish(items, now_iso())
+        try:
+            record_pilot_alert_changes(list(snapshot.items), snapshot.fetched_at)
+        except Exception as exc:
+            print(f"V2 pilot alert processing failed: {type(exc).__name__}")
+    finally:
+        _v2_pilot_poll_lock.release()
+
+
+@app.get("/v2/ais")
+def v2_ais():
+    if not require_api_key():
+        return jsonify({"ok": False, "error": "invalid api key"}), 401
+    snapshot = v2_ais_cache.snapshot()
+    if snapshot.fetched_at is None:
+        return jsonify(snapshot.response()), 503
+
+    keys = {normalize_ship_match_key(name) for name in request.args.get("ships", "").split(",")}
+    keys.discard("")
+    query = normalize_ship_match_key(request.args.get("q", ""))
+    matches = []
+    search_count = 0
+    if keys or query:
+        for item in snapshot.items:
+            key = normalize_ship_match_key(pick_ship_name(item))
+            if key in keys:
+                matches.append(item)
+            elif query and search_count < V2_AIS_SEARCH_LIMIT:
+                mmsi = pick_text(item, ["aisMmsi", "mmsi", "MMSI", "mmsiNo"], "")
+                if query in key or (query.isdecimal() and query in mmsi):
+                    matches.append(item)
+                    search_count += 1
+    return jsonify(snapshot.response(matches))
+
+
+@app.get("/v2/pilot-forecast")
+def v2_pilot_forecast():
+    if not require_api_key():
+        return jsonify({"ok": False, "error": "invalid api key"}), 401
+    snapshot = v2_pilot_cache.snapshot()
+    return jsonify(snapshot.response()), 200 if snapshot.fetched_at is not None else 503
 
 
 # 3.1.8 Port-MIS 선박입출항현황 엑셀 업로드/파싱 기능
@@ -1536,16 +1655,14 @@ def send_test():
         },
     )
 
-    history = read_json(EVENT_FILE, [])
-    history.insert(0, {
+    append_event_history([{
         "type": "test",
         "title": title,
         "body": body,
         "success": result["success"],
         "errors": result["errors"],
         "time": now_iso(),
-    })
-    write_json(EVENT_FILE, history[:200])
+    }])
 
     return jsonify(result)
 
@@ -1589,8 +1706,7 @@ def test_ship_alert():
 
     print(f"SHIP ALERT result ship={ship_name} result={result}")
 
-    history = read_json(EVENT_FILE, [])
-    history.insert(0, {
+    append_event_history([{
         "type": "ship_test_alert",
         "shipName": ship_name,
         "title": title,
@@ -1599,8 +1715,7 @@ def test_ship_alert():
         "success": result["success"],
         "errors": result["errors"],
         "time": now_iso(),
-    })
-    write_json(EVENT_FILE, history[:200])
+    }])
 
     return jsonify({
         "ok": True,
@@ -2844,7 +2959,12 @@ def detect_ship_events(ship_name: str, current: Dict[str, Any], previous: Dict[s
     return events
 
 
-def perform_ais_check_once(force: bool = False, source: str = "manual") -> Dict[str, Any]:
+def perform_ais_check_once(
+    force: bool = False,
+    source: str = "manual",
+    *,
+    ais_list: List[Dict[str, Any]] | None = None,
+) -> Dict[str, Any]:
     """
     UPA AIS를 1회 조회하고, watchlist에 등록된 선박의 상태 변화를 감지해서 해당 사용자에게만 FCM을 발송합니다.
     2.9.13부터는 단순 감지가 아니라 이전 상태와 비교해 입항/출항/정박/상태/위치 변화를 분리합니다.
@@ -2880,16 +3000,17 @@ def perform_ais_check_once(force: bool = False, source: str = "manual") -> Dict[
 
     prune_baseline_pending_to_watched(watched_ships)
 
-    try:
-        ais_list = fetch_upa_ais_list()
-    except Exception as exc:
-        return {
-            "ok": False,
-            "error": "ais fetch failed",
-            "detail": str(exc),
-            "source": source,
-            "time": now_iso(),
-        }
+    if ais_list is None:
+        try:
+            ais_list = fetch_upa_ais_list()
+        except Exception as exc:
+            return {
+                "ok": False,
+                "error": "ais fetch failed",
+                "detail": str(exc),
+                "source": source,
+                "time": now_iso(),
+            }
 
     detected_ships = {}
     for item in ais_list:
@@ -3098,12 +3219,10 @@ def perform_ais_check_once(force: bool = False, source: str = "manual") -> Dict[
         "time": checked_at,
     }
 
-    history = read_json(EVENT_FILE, [])
-    history.insert(0, {
+    append_event_history([{
         "type": "check_ais_state_change" if source == "auto" else "check_ais_once_state_change",
         **result_payload,
-    })
-    write_json(EVENT_FILE, history[:200])
+    }])
 
     return result_payload
 
@@ -3132,6 +3251,24 @@ def auto_check_status():
     return jsonify(payload)
 
 
+def run_v2_auto_cycle() -> Dict[str, Any]:
+    try:
+        # One provider read feeds both the API and the existing AIS alert path.
+        items = collect_v2_ais()
+    except Exception as exc:
+        return {
+            "ok": False,
+            "error": "ais fetch failed",
+            "detail": str(exc),
+            "source": "auto",
+            "time": now_iso(),
+        }
+    else:
+        return perform_ais_check_once(force=False, source="auto", ais_list=items)
+    finally:
+        collect_v2_pilot_if_due()
+
+
 def auto_checker_loop() -> None:
     global auto_checker_last_run, auto_checker_last_result, auto_checker_run_count
     global auto_checker_last_started, auto_checker_last_completed, auto_checker_last_error
@@ -3152,7 +3289,7 @@ def auto_checker_loop() -> None:
                 auto_checker_last_run = started_ts
                 auto_checker_run_count += 1
 
-            result = perform_ais_check_once(force=False, source="auto")
+            result = run_v2_auto_cycle()
             auto_checker_last_result = result
             update_health_from_check_result(result, int((time.time() - started_mono) * 1000))
             print(f"AUTO CHECK RESULT: {result}")
@@ -3186,24 +3323,74 @@ def ensure_auto_checker_running() -> None:
 
     current_pid = os.getpid()
 
-    if (
-        auto_checker_started
-        and auto_checker_pid == current_pid
-        and auto_checker_thread is not None
-        and getattr(auto_checker_thread, "is_alive", lambda: False)()
-    ):
-        return
+    with auto_checker_start_lock:
+        if (
+            auto_checker_started
+            and auto_checker_pid == current_pid
+            and auto_checker_thread is not None
+            and auto_checker_thread.is_alive()
+        ):
+            return
 
-    auto_checker_started = True
-    auto_checker_pid = current_pid
+        auto_checker_started = True
+        auto_checker_pid = current_pid
 
-    thread = threading.Thread(target=auto_checker_loop, daemon=True)
-    auto_checker_thread = thread
-    thread.start()
-    print(f"AUTO CHECKER THREAD STARTED pid={current_pid}")
+        thread = threading.Thread(target=auto_checker_loop, daemon=True)
+        auto_checker_thread = thread
+        thread.start()
+        print(f"AUTO CHECKER THREAD STARTED pid={current_pid}")
 
 def start_auto_checker() -> None:
     ensure_auto_checker_running()
+
+
+def save_watch_registration(
+    token: str,
+    ships: List[str] | None,
+    notification_off_ships: List[str],
+    source: str = "",
+) -> Dict[str, Any]:
+    with watch_lock:
+        watch = read_json(WATCH_FILE, {})
+        if not isinstance(watch, dict):
+            watch = {}
+        if ships is None:
+            watch.pop(token, None)
+        else:
+            previous = watch.get(token)
+            record = {
+                "ships": ships,
+                "notificationOffShips": notification_off_ships,
+                "updatedAt": now_iso(),
+            }
+            if source:
+                record["source"] = source
+            if isinstance(previous, dict) and "pilotAlertSettings" in previous:
+                record["pilotAlertSettings"] = previous["pilotAlertSettings"]
+            watch[token] = record
+        write_json(WATCH_FILE, watch)
+        return watch
+
+
+@app.post("/v2/pilot-alert-settings")
+def set_pilot_alert_settings():
+    if not require_api_key():
+        return jsonify({"ok": False, "error": "invalid api key"}), 401
+
+    payload = request.get_json(silent=True)
+    settings = validated_pilot_settings(payload)
+    token = payload.get("token") if isinstance(payload, dict) else None
+    if settings is None or not isinstance(token, str) or not token.strip():
+        return jsonify({"ok": False, "error": "invalid pilot alert settings"}), 400
+
+    with watch_lock:
+        watch = read_json(WATCH_FILE, {})
+        record = watch.get(token.strip()) if isinstance(watch, dict) else None
+        if not isinstance(record, dict):
+            return jsonify({"ok": False, "error": "watch registration required"}), 404
+        record["pilotAlertSettings"] = settings
+        write_json(WATCH_FILE, watch)
+    return jsonify({"ok": True})
 
 
 @app.post("/register-watch")
@@ -3223,13 +3410,7 @@ def register_watch():
 
     normalized_ships = unique_ship_list(ships)
     notification_off_ships = [name for name in notification_off_ships if name in normalized_ships]
-    watch = read_json(WATCH_FILE, {})
-    watch[token] = {
-        "ships": normalized_ships,
-        "notificationOffShips": notification_off_ships,
-        "updatedAt": now_iso(),
-    }
-    write_json(WATCH_FILE, watch)
+    watch = save_watch_registration(token, normalized_ships, notification_off_ships)
 
     baseline_pending_added = mark_baseline_pending_for_missing_state(
         normalized_ships,
@@ -3275,27 +3456,30 @@ def set_ship_notification():
     if not ship_name:
         return jsonify({"ok": False, "error": "shipName is required"}), 400
 
-    watch = read_json(WATCH_FILE, {})
-    item = watch.get(token) if isinstance(watch, dict) else None
-    if not isinstance(item, dict):
-        item = {"ships": [], "updatedAt": now_iso()}
+    with watch_lock:
+        watch = read_json(WATCH_FILE, {})
+        if not isinstance(watch, dict):
+            watch = {}
+        item = watch.get(token)
+        if not isinstance(item, dict):
+            item = {"ships": [], "updatedAt": now_iso()}
 
-    ships = unique_ship_list(item.get("ships", []))
-    if ship_name not in ships:
-        ships.append(ship_name)
+        ships = unique_ship_list(item.get("ships", []))
+        if ship_name not in ships:
+            ships.append(ship_name)
 
-    notification_off_ships = unique_ship_list(item.get("notificationOffShips", []))
-    if enabled_bool:
-        notification_off_ships = [name for name in notification_off_ships if name != ship_name]
-    elif ship_name not in notification_off_ships:
-        notification_off_ships.append(ship_name)
+        notification_off_ships = unique_ship_list(item.get("notificationOffShips", []))
+        if enabled_bool:
+            notification_off_ships = [name for name in notification_off_ships if name != ship_name]
+        elif ship_name not in notification_off_ships:
+            notification_off_ships.append(ship_name)
 
-    item["ships"] = ships
-    item["notificationOffShips"] = [name for name in notification_off_ships if name in ships]
-    item["updatedAt"] = now_iso()
-    item["source"] = "set-ship-notification"
-    watch[token] = item
-    write_json(WATCH_FILE, watch)
+        item["ships"] = ships
+        item["notificationOffShips"] = [name for name in notification_off_ships if name in ships]
+        item["updatedAt"] = now_iso()
+        item["source"] = "set-ship-notification"
+        watch[token] = item
+        write_json(WATCH_FILE, watch)
 
     summary = watch_summary(watch, token=token, ship_name=ship_name)
     print(f"SET SHIP NOTIFICATION token={token[:12]}... ship={ship_name} enabled={enabled_bool} summary={summary}")
@@ -3328,18 +3512,7 @@ def unregister_watch():
 
     normalized_ships = unique_ship_list(ships)
     notification_off_ships = [name for name in notification_off_ships if name in normalized_ships]
-    watch = read_json(WATCH_FILE, {})
-
-    if normalized_ships:
-        watch[token] = {
-            "ships": normalized_ships,
-            "notificationOffShips": notification_off_ships,
-            "updatedAt": now_iso(),
-        }
-    else:
-        watch.pop(token, None)
-
-    write_json(WATCH_FILE, watch)
+    watch = save_watch_registration(token, normalized_ships or None, notification_off_ships)
 
     ship_name = str(payload.get("shipName", "")).strip()
     summary = watch_summary(watch, token=token, ship_name=ship_name)
@@ -3428,13 +3601,7 @@ def my_watch():
     # Render 재배포 후 /tmp 데이터가 비어도 앱이 로컬 SharedPreferences의 선박목록을 보내주면 즉시 복구합니다.
     if token and incoming_ships:
         incoming_notification_off_ships = [name for name in incoming_notification_off_ships if name in incoming_ships]
-        watch[token] = {
-            "ships": incoming_ships,
-            "notificationOffShips": incoming_notification_off_ships,
-            "updatedAt": now_iso(),
-            "source": "my-watch-sync",
-        }
-        write_json(WATCH_FILE, watch)
+        watch = save_watch_registration(token, incoming_ships, incoming_notification_off_ships, "my-watch-sync")
         baseline_pending_added = mark_baseline_pending_for_missing_state(
             incoming_ships,
             source="my-watch-sync",
@@ -3490,7 +3657,8 @@ def alert_history():
     if not require_api_key():
         return jsonify({"ok": False, "error": "invalid api key"}), 401
 
-    history = read_json(EVENT_FILE, [])
+    with event_history_lock:
+        history = read_json(EVENT_FILE, [])
     alert_state = read_json(AIS_ALERT_FILE, {})
 
     return jsonify({
@@ -3509,7 +3677,8 @@ def clear_alert_history():
     if not require_api_key():
         return jsonify({"ok": False, "error": "invalid api key"}), 401
 
-    write_json(EVENT_FILE, [])
+    with event_history_lock:
+        write_json(EVENT_FILE, [])
     write_json(AIS_ALERT_FILE, {})
     write_json(AIS_SHIP_STATE_FILE, {})
     write_json(AIS_BASELINE_FILE, {})
