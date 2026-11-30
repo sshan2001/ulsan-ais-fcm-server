@@ -15,6 +15,7 @@ from berthing_learning import BerthingLearner
 from motion_integration import MotionTracker, MotionUpdate
 from motion_judgment import EventKind
 from motion_storage import FirestoreMotionStore, MotionPersistence, TransitionRecord
+from ship_timeline import FirestoreTimelineStore, ShipTimeline
 from pilot_alerts_v2 import PilotAlertTracker, validated_pilot_settings
 from v2_feeds import V2FeedCache, ais_observed_at, fetch_pilot_forecast_rows
 
@@ -656,6 +657,23 @@ def _connect_motion_storage() -> FirestoreMotionStore | None:
 motion_persistence = MotionPersistence(connect=_connect_motion_storage)
 
 
+def _connect_timeline_storage() -> FirestoreTimelineStore | None:
+    store = _connect_motion_storage()
+    return None if store is None else FirestoreTimelineStore(store._client)
+
+
+# 2026-11-30: 배마다 움직임·도선 변화 기록(앱 히스토리 화면용). 6개월·500건, Firestore ship_timeline_v1.
+ship_timeline = ShipTimeline(connect=_connect_timeline_storage)
+
+
+def _record_timeline(action) -> None:
+    try:
+        action()
+        ship_timeline.flush(datetime.now(timezone.utc))
+    except Exception as exc:
+        print(f"SHIP TIMELINE record failed: {type(exc).__name__}")
+
+
 def _restore_berthing_samples(checked_at: datetime) -> None:
     trips = motion_persistence.prepare(motion_tracker, checked_at)
     if trips:
@@ -868,6 +886,7 @@ def collect_v2_pilot_if_due(*, monotonic_now: float | None = None) -> None:
                     snapshot = v2_pilot_cache.publish(items, fetched_at)
         else:
             snapshot = v2_pilot_cache.publish(items, fetched_at)
+        _record_timeline(lambda: ship_timeline.record_pilot(items, datetime.fromisoformat(fetched_at)))
         try:
             record_pilot_alert_changes(list(snapshot.items), snapshot.fetched_at)
         except Exception as exc:
@@ -900,6 +919,22 @@ def v2_ais():
                     matches.append(item)
                     search_count += 1
     return jsonify(snapshot.response(matches))
+
+
+@app.get("/v2/ship-timeline")
+def v2_ship_timeline():
+    if not require_api_key():
+        return jsonify({"ok": False, "error": "invalid api key"}), 401
+    ship = request.args.get("ship", "").strip()
+    if not ship:
+        return jsonify({"ok": False, "error": "ship required"}), 400
+    now = datetime.now(timezone.utc)
+    return jsonify({
+        "ok": True,
+        "ship": ship,
+        "items": [entry.to_json() for entry in ship_timeline.items_for(ship, now)],
+        "fetchedAt": now.isoformat(),
+    })
 
 
 @app.get("/v2/pilot-forecast")
@@ -3505,6 +3540,9 @@ def perform_ais_check_once(
             ais_list, pilot_rows, watch, now,
             resolve_zone=resolve_zone_decision, quiet_names=set(snapshots).union(pending),
         )
+        moved = [update for update in updates if update.events]
+        if moved:
+            _record_timeline(lambda: [ship_timeline.record_motion(u.ship_name, u.events, now) for u in moved])
         if AIS_MOTION_MODE == "active":
             result = _active_motion_check(
                 updates, watch, snapshots, pending, ais_count=len(ais_list), source=source, force=force, now=now,

@@ -57,6 +57,8 @@ class V2FeedTests(unittest.TestCase):
         self.enterContext(patch.object(service, "v2_pilot_cache", service.V2FeedCache()))
         self.enterContext(patch.object(service, "_next_v2_pilot_poll", 0.0))
         self.enterContext(patch.object(service, "PILOT_POLL_INTERVAL_SECONDS", 60))
+        from ship_timeline import MemoryTimelineStore, ShipTimeline
+        self.enterContext(patch.object(service, "ship_timeline", ShipTimeline(MemoryTimelineStore()), create=True))
 
     def get(self, path, **query):
         return self.client.get(path, headers=KEY, query_string=query)
@@ -213,6 +215,40 @@ class V2FeedTests(unittest.TestCase):
                 self.assertEqual(fetch.call_count, 2)
                 self.assertEqual(collect_pilot.call_count, 2)
 
+    def test_ship_timeline_requires_key_and_ship(self):
+        self.assertEqual(self.client.get("/v2/ship-timeline", query_string={"ship": "A"}).status_code, 401)
+        missing = self.get("/v2/ship-timeline")
+        self.assertEqual(missing.status_code, 400)
+        self.assertEqual(missing.json, {"ok": False, "error": "ship required"})
+
+    def test_ship_timeline_returns_pilot_entries_for_spelling_variant(self):
+        with patch.object(service, "record_pilot_alert_changes", create=True):
+            with patch.object(service.requests, "post", side_effect=[
+                remote_response(pilot_html("KEOYOUNG SUN 3")),
+                remote_response(pilot_html("TOMORROW TEST")),
+            ]):
+                with patch.object(service, "now_iso", return_value=NOW):
+                    service.collect_v2_pilot_if_due(monotonic_now=100.0)
+        body = self.get("/v2/ship-timeline", ship="keoyoung sun3").json
+        self.assertTrue(body["ok"])
+        self.assertEqual(body["ship"], "keoyoung sun3")
+        planned = [item for item in body["items"] if item["kind"] == "pilot_planned"]
+        self.assertEqual(len(planned), 1)
+        self.assertEqual((planned[0]["planned"], planned[0]["from"], planned[0]["to"]), ("11:00", "P/S", "SOIL#2"))
+        self.assertEqual(planned[0]["at"], NOW)
+        self.assertIn("pilot_pob", [item["kind"] for item in body["items"]])
+
+    def test_ship_timeline_records_motion_events(self):
+        from datetime import datetime, timezone
+        from types import SimpleNamespace
+        from motion_judgment import EventKind, MotionEvent
+
+        observed = datetime(2026, 11, 29, 2, 0, tzinfo=timezone.utc)
+        update = SimpleNamespace(ship_name="STENA TEST", events=(MotionEvent(EventKind.BERTHED, observed, "울산본항 4부두"),))
+        with patch.object(service, "AIS_MOTION_MODE", "shadow"),                 patch.object(service.motion_tracker, "observe", return_value=[update]),                 patch.object(service, "_perform_legacy_ais_check_once", return_value={"ok": True}):
+            service.perform_ais_check_once(source="auto", ais_list=SAMPLE_AIS)
+        items = self.get("/v2/ship-timeline", ship="STENA TEST").json["items"]
+        self.assertEqual([(i["kind"], i["place"]) for i in items], [("berthed", "울산본항 4부두")])
 
 if __name__ == "__main__":
     unittest.main()
