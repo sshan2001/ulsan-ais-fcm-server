@@ -237,7 +237,7 @@ def test_confirmed_reberthing_cancels_the_old_candidate_and_new_departure_opens_
     )
     assert state.phase is MotionPhase.BERTHED
     assert [event.kind for event in events] == [EventKind.BERTHED]
-    assert reasons == ["confirmed_stop"]
+    assert reasons == []  # the candidate already ended when the ship came back inside; no noisy log
     state, events = play(state, report(7, 300, north=130), report(8, 350, north=150))
     assert [event.kind for event in events] == [EventKind.DEPARTURE]
     assert outer_events(events) == []
@@ -270,3 +270,35 @@ def test_confirmed_signal_loss_discards_old_crossing_evidence():
     state, _ = play(state, report(24 * 60 + 6, 350))
     _, events = play(state, report(24 * 60 + 7, 400))
     assert outer_events(events) == []
+
+
+def test_slow_drift_outside_does_not_record_an_outer_departure():
+    # A ship drifting or swinging at anchor beyond the boundary (0.3–0.5 kn) is not leaving port.
+    state = departed()
+    observations = [report(5 + i * 3, 300 + i * 30, speed=0.4) for i in range(12)]  # ~0.3 kn: +30 m per 3 min
+    state, events = play(state, *observations)
+    assert outer_events(events) == []
+
+
+def test_departure_that_was_never_confirmed_expires_after_six_hours():
+    state = departed()
+    state = note_missing(state, T0 + timedelta(minutes=10), feed_succeeded=True)
+    later = 6 * 60 + 30  # back 6.5 hours later, waiting outside, then moving
+    reasons = []
+    state, _ = advance_motion(state, report(later, 400), on_outer_evidence_dropped=reasons.append)
+    assert not state.outer_departure_pending
+    assert reasons == ["pending_expired"]
+    _, events = play(state, report(later + 1, 460), report(later + 2, 520))
+    assert outer_events(events) == []
+
+
+def test_normal_stop_without_an_outside_candidate_logs_nothing():
+    state, _ = play(departed(), report(4, 0))
+    state, _ = play(state, report(5, 0, north=100, speed=0, area=Area.BERTH, area_id="P#2"))
+    reasons = []
+    state, _ = advance_motion(
+        state, report(6, 0, north=100, speed=0, area=Area.BERTH, area_id="P#2"),
+        on_outer_evidence_dropped=reasons.append,
+    )
+    assert state.phase is MotionPhase.BERTHED
+    assert reasons == []

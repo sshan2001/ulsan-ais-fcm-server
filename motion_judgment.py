@@ -49,6 +49,10 @@ _OUTER_DEPARTURE_MIN_DISTANCE_M = 300.0
 _OUTER_DEPARTURE_PROGRESS_M = 50.0
 _OUTER_DEPARTURE_CROSSING_WINDOW = timedelta(minutes=15)
 _OUTER_DEPARTURE_CONFIRMATION_WINDOW = timedelta(minutes=10)
+# A ship drifting or swinging at anchor outside is not leaving port: a re-armed candidate and the
+# confirmation need way on, and a departure never confirmed stops waiting after a few hours.
+_OUTER_DEPARTURE_MIN_SPEED_KN = 2.0
+_OUTER_DEPARTURE_PENDING_MAX = timedelta(hours=6)
 
 
 @dataclass(frozen=True)
@@ -101,6 +105,7 @@ class MotionState:
     _candidate: _Candidate | None = None
     outer_departure_pending: bool = False
     _outer_departure: _OuterDepartureEvidence | None = None
+    outer_departure_since: datetime | None = None
 
 
 def parse_ais_report_time(updt_tm: object) -> datetime | None:
@@ -259,17 +264,28 @@ def _advance_outer_departure(
     departed = any(event.kind in (EventKind.DEPARTURE, EventKind.ANCHORAGE_DEPARTURE) for event in events)
     if not departed and not previous.outer_departure_pending:
         return state, events
+    closed = {"outer_departure_pending": False, "_outer_departure": None, "outer_departure_since": None}
     if state.phase in (MotionPhase.BERTHED, MotionPhase.ANCHORED):
-        if previous._outer_departure is not None and on_evidence_dropped is not None:
+        dropped = previous._outer_departure
+        if dropped is not None and dropped.outside is not None and on_evidence_dropped is not None:
             on_evidence_dropped("confirmed_stop")
-        return replace(state, outer_departure_pending=False, _outer_departure=None), events
+        return replace(state, **closed), events
+
+    at = state.last_observed_at
+    # A restored pending flag has no start time: count from the first fix after the restart.
+    since = at if departed else (previous.outer_departure_since or at)
+    if not departed and at - since > _OUTER_DEPARTURE_PENDING_MAX:
+        if on_evidence_dropped is not None:
+            on_evidence_dropped("pending_expired")
+        return replace(state, **closed), events
 
     # The voyage remains open through a fairway phase change, until a stop or a confirmed exit.
     evidence = None if departed else previous._outer_departure
     distance = report.outside_managed_distance_m
-    at = state.last_observed_at
+    pending = {"outer_departure_pending": True, "outer_departure_since": since}
     if distance is None or not isfinite(distance) or distance < 0:
-        return replace(state, outer_departure_pending=True, _outer_departure=evidence), events
+        return replace(state, _outer_departure=evidence, **pending), events
+    under_way = report.speed_knots is not None and report.speed_knots >= _OUTER_DEPARTURE_MIN_SPEED_KN
 
     inside_at = evidence.inside_at if evidence is not None else None
     outside = evidence.outside if evidence is not None else None
@@ -285,23 +301,25 @@ def _advance_outer_departure(
             drop_reason = "confirmation_window_expired"
             inside_at = None
             outside = None
-        elif distance - first_distance >= _OUTER_DEPARTURE_PROGRESS_M - _DISTANCE_EPSILON_M:
+        elif under_way and distance - first_distance >= _OUTER_DEPARTURE_PROGRESS_M - _DISTANCE_EPSILON_M:
             event = MotionEvent(EventKind.OUTER_DEPARTURE, at)
-            return replace(state, outer_departure_pending=False, _outer_departure=None), (*events, event)
+            return replace(state, **closed), (*events, event)
     elif inside_at is not None and at - inside_at > _OUTER_DEPARTURE_CROSSING_WINDOW:
         drop_reason = "inside_window_expired"
         inside_at = None
 
     # After a gap, an increase from the last valid distance can start a new candidate. It needs
     # another fresh observation to confirm 50 m of travel from this point.
-    moving_outward = evidence is not None and distance - evidence.last_distance_m > _DISTANCE_EPSILON_M
+    moving_outward = (
+        under_way and evidence is not None and distance - evidence.last_distance_m > _DISTANCE_EPSILON_M
+    )
     if outside is None and distance >= _OUTER_DEPARTURE_MIN_DISTANCE_M - _DISTANCE_EPSILON_M:
         if inside_at is not None or moving_outward:
             outside = (at, distance)
     if drop_reason is not None and on_evidence_dropped is not None:
         on_evidence_dropped(drop_reason)
     evidence = _OuterDepartureEvidence(distance, inside_at, outside)
-    return replace(state, outer_departure_pending=True, _outer_departure=evidence), events
+    return replace(state, _outer_departure=evidence, **pending), events
 
 
 def advance_motion(
