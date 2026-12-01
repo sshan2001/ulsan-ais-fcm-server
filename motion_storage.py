@@ -84,6 +84,7 @@ def _encode_state(record: StoredMotion) -> dict:
         "anchorageRadiusM": state.anchorage_radius_m,
         "missingSince": _optional_utc(state.missing_since),
         "signalLostAt": _optional_utc(state.signal_lost_at),
+        "outerDeparturePending": state.outer_departure_pending,
         "names": list(record.names),
         "callSigns": list(record.call_signs),
         "transitions": [{
@@ -119,6 +120,7 @@ def _decode_state(data: dict) -> StoredMotion:
             phase=phase, last_observed_at=_utc(data["lastObservedAt"]), reference_position=position,
             area_id=data.get("areaId"), anchorage_radius_m=radius,
             missing_since=_optional_utc(data.get("missingSince")), signal_lost_at=_optional_utc(data.get("signalLostAt")),
+            outer_departure_pending=data.get("outerDeparturePending") is True,
         ),
         names=tuple(name for name in data.get("names", []) or [] if isinstance(name, str)),
         call_signs=tuple(sign for sign in data.get("callSigns", []) or [] if isinstance(sign, str)),
@@ -152,7 +154,8 @@ class MemoryMotionStore:
         return list(self._states.values())
 
     def save_state(self, record: StoredMotion) -> None:
-        self._states[record.identity] = replace(record, state=replace(record.state, _candidate=None))
+        state = replace(record.state, _candidate=None, _outer_departure=None)
+        self._states[record.identity] = replace(record, state=state)
 
     def load_recent_trips(self, since: datetime) -> list[BerthingTrip]:
         return [trip for trip in self._trips.values() if trip.berthed_at >= since]
@@ -273,7 +276,7 @@ class MotionPersistence:
             self._latest.pop(promoted_from, None)
             self._dirty.pop(promoted_from, None)
         record = StoredMotion(
-            identity, replace(state, _candidate=None), names, call_signs,
+            identity, replace(state, _candidate=None, _outer_departure=None), names, call_signs,
             transitions or (previous.transitions if previous else ()),
         )
         self._latest[identity] = record

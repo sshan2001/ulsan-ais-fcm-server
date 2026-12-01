@@ -68,6 +68,69 @@ def test_restore_discards_unconfirmed_candidate_and_keeps_confirmed_anchor():
     assert [event.kind for event in departure.events] == [EventKind.ANCHORAGE_DEPARTURE]
 
 
+def test_restore_keeps_outer_departure_pending_but_requires_new_boundary_observations():
+    def collect(tracker, minute, distance):
+        return observe(
+            tracker, [report(minute, metres_north=100 + 100 * minute, speed=6.0)], minute,
+            zone="broad_area", outside_managed_distance=lambda *_: distance,
+        )
+
+    original = MotionTracker()
+    original.restore(
+        MMSI, MotionState(MotionPhase.DEPARTING, START, outer_departure_pending=True),
+        names=("SAMPLE STAR",), restored_at=START,
+    )
+    collect(original, 1, 0)
+    [first_outside] = collect(original, 2, 350)
+    assert first_outside.events == ()
+    assert first_outside.state.outer_departure_pending is True
+
+    restarted = MotionTracker()
+    restarted.restore(MMSI, first_outside.state, names=first_outside.names, restored_at=START + timedelta(minutes=2))
+    [without_restart] = collect(original, 3, 410)
+    assert [event.kind for event in without_restart.events] == [EventKind.OUTER_DEPARTURE]
+    [after_restart] = collect(restarted, 3, 410)
+    assert after_restart.events == ()
+    assert after_restart.state.outer_departure_pending is True
+
+    [new_candidate] = collect(restarted, 4, 470)
+    assert new_candidate.events == ()
+    [new_crossing] = collect(restarted, 5, 530)
+    assert [event.kind for event in new_crossing.events] == [EventKind.OUTER_DEPARTURE]
+    assert new_crossing.state.outer_departure_pending is False
+
+
+def test_tracker_logs_the_ship_and_reason_once_when_outer_departure_evidence_expires(capsys):
+    tracker = MotionTracker()
+    tracker.restore(MMSI, MotionState(MotionPhase.DEPARTING, START, outer_departure_pending=True),
+                    names=("SAMPLE STAR",), restored_at=START)
+
+    for minute, distance in ((1, 0), (17, 320), (28, 321), (29, 324)):
+        observe(tracker, [report(minute, metres_north=500 + minute, speed=6)], minute,
+                zone="broad_area", outside_managed_distance=lambda *_: distance)
+
+    logs = [line for line in capsys.readouterr().out.splitlines() if line.startswith("OUTER DEPARTURE evidence dropped:")]
+    assert logs == [
+        "OUTER DEPARTURE evidence dropped: SAMPLE STAR inside_window_expired",
+        "OUTER DEPARTURE evidence dropped: SAMPLE STAR confirmation_window_expired",
+    ]
+
+
+def test_tracker_logs_discarded_outer_departure_evidence_once_when_the_signal_is_lost(capsys):
+    tracker = MotionTracker()
+    tracker.restore(MMSI, MotionState(MotionPhase.DEPARTING, START, outer_departure_pending=True),
+                    names=("SAMPLE STAR",), restored_at=START)
+    observe(tracker, [report(1, metres_north=500, speed=6)], 1,
+            zone="broad_area", outside_managed_distance=lambda *_: 0)
+    observe(tracker, [report(2, metres_north=1000, speed=6)], 2,
+            zone="broad_area", outside_managed_distance=lambda *_: 320)
+    for minute in (3, 24 * 60 + 3, 24 * 60 + 4):
+        observe(tracker, [], minute)
+
+    assert tracker.states[MMSI].phase is MotionPhase.SIGNAL_LOST
+    assert capsys.readouterr().out.splitlines() == ["OUTER DEPARTURE evidence dropped: SAMPLE STAR signal_lost"]
+
+
 def test_restored_aliases_and_call_sign_select_a_vessel_even_if_the_live_name_changes():
     tracker = MotionTracker()
     state = MotionState(MotionPhase.APPROACH, START)

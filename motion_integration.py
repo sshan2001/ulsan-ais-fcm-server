@@ -37,6 +37,10 @@ _AREAS = {
 _UNSELECTED_RETENTION = timedelta(hours=24)
 
 
+def _report_outer_evidence_drop(ship_name: str, reason: str) -> None:
+    print(f"OUTER DEPARTURE evidence dropped: {' '.join(ship_name.split())} {reason}", flush=True)
+
+
 @dataclass(frozen=True)
 class MotionUpdate:
     identity: str
@@ -241,7 +245,7 @@ class MotionTracker:
         if current and state.last_observed_at <= current.state.last_observed_at:
             return
         self._remembered[identity] = _Remembered(
-            replace(state, _candidate=None),
+            replace(state, _candidate=None, _outer_departure=None),
             {name.strip().upper() for name in names if name.strip()},
             {_key(sign) for sign in call_signs} - {""},
             restored_at,
@@ -315,6 +319,7 @@ class MotionTracker:
         *,
         resolve_zone: Callable[[float, float], dict],
         quiet_names: Iterable[str] = (),
+        outside_managed_distance: Callable[[float, float], float | None] | None = None,
     ) -> list[MotionUpdate]:
         """Advance selected vessels from a successful poll, sharing its AIS rows with the API."""
         vessels = self._catalogue(ais_rows)
@@ -340,6 +345,8 @@ class MotionTracker:
                     state = note_missing(memory.state, checked_at, feed_succeeded=True)
                     if state is not None:
                         if state.phase is MotionPhase.SIGNAL_LOST and memory.state.phase is not MotionPhase.SIGNAL_LOST:
+                            if memory.state._outer_departure is not None:
+                                _report_outer_evidence_drop(min(memory.names, default=identity), "signal_lost")
                             signal_losses.append(MotionCheckpoint(
                                 identity, state, tuple(sorted(memory.names)), tuple(sorted(memory.call_signs)),
                                 memory.promoted_from,
@@ -352,21 +359,31 @@ class MotionTracker:
                 continue
             zone = resolve_zone(lat, lon)
             area = _AREAS.get(zone.get("zoneType"), Area.OPEN_WATER)
+            outside_distance = None
+            if outside_managed_distance is not None and previous is not None and (
+                previous.phase in (MotionPhase.BERTHED, MotionPhase.ANCHORED) or previous.outer_departure_pending
+            ):
+                outside_distance = 0.0 if area is not Area.OPEN_WATER else outside_managed_distance(lat, lon)
             report = Observation(
                 observed_at=observed_at, lat=lat, lon=lon, speed_knots=_number(raw, _SPEED_FIELDS),
                 area=area, area_id=zone.get("selectedZone"), length_m=_number(raw, _LENGTH_FIELDS),
+                outside_managed_distance_m=outside_distance,
             )
             names = vessel.names | target.watch_names
             baseline = previous is None and bool(
                 identity in quiet or quiet & {_mmsi(name) or _key(name) for name in names}
             )
-            state, events = advance_motion(previous, report, baseline=baseline)
+            ship_name = _text(raw, _NAME_FIELDS).upper() or min(vessel.names, default=identity)
+            state, events = advance_motion(
+                previous, report, baseline=baseline,
+                on_outer_evidence_dropped=lambda reason: _report_outer_evidence_drop(ship_name, reason),
+            )
             if state is None or state is previous:
                 continue
             self._remembered[identity] = _Remembered(state, vessel.names, vessel.call_signs, checked_at)
             updates.append(MotionUpdate(
                 identity=identity, names=tuple(sorted(vessel.names)), call_signs=tuple(sorted(vessel.call_signs)),
-                ship_name=_text(raw, _NAME_FIELDS).upper() or min(vessel.names, default=identity),
+                ship_name=ship_name,
                 mmsi=_mmsi(identity) or "-", raw=raw, zone=zone, observation=report,
                 watch_names=tuple(sorted(target.watch_names)), recipient_tokens=tuple(sorted(target.recipients)),
                 muted_device_count=target.muted_count, previous=previous, state=state,

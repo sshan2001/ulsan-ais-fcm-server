@@ -63,7 +63,7 @@ motion_cycle_lock = threading.Lock()
 berthing_learner = BerthingLearner()
 berthing_lock = threading.Lock()
 
-SERVER_VERSION = "3.2.2-outside-managed-area-suppress"
+SERVER_VERSION = "3.2.3-outer-departure"
 SERVER_STARTED_AT = datetime.now(timezone.utc).isoformat()
 
 MANAGED_POINT_BUFFER_KM = float(os.environ.get("ULSAN_MANAGED_POINT_BUFFER_KM", "1.5"))
@@ -658,8 +658,15 @@ motion_persistence = MotionPersistence(connect=_connect_motion_storage)
 
 
 def _connect_timeline_storage() -> FirestoreTimelineStore | None:
-    store = _connect_motion_storage()
-    return None if store is None else FirestoreTimelineStore(store._client)
+    if not firebase_ready or firebase_admin is None:
+        return None
+    try:
+        admin_app = firebase_admin.get_app()
+    except ValueError:
+        return None
+    from firebase_admin import firestore
+
+    return FirestoreTimelineStore(firestore.client(app=admin_app))
 
 
 # 2026-11-30: 배마다 움직임·도선 변화 기록(앱 히스토리 화면용). 6개월·500건, Firestore ship_timeline_v1.
@@ -2512,6 +2519,49 @@ def _nearest_polygon_distance_km(lat: float, lon: float, areas: List[Dict[str, A
     return nearest
 
 
+def _polygon_edge_distance_km(lat: float, lon: float, coords: List[tuple[float, float]]) -> float:
+    # A local tangent plane is sufficient for the small harbor polygons.
+    lat_scale = math.pi * 6371.0 / 180.0
+    lon_scale = lat_scale * math.cos(math.radians(lat))
+    points = [((p_lon - lon) * lon_scale, (p_lat - lat) * lat_scale) for p_lat, p_lon in coords]
+    nearest = math.inf
+    x, y = points[-1]
+    for end_x, end_y in points:
+        dx, dy = end_x - x, end_y - y
+        length_sq = dx * dx + dy * dy
+        t = min(1.0, max(0.0, -(x * dx + y * dy) / length_sq)) if length_sq else 0.0
+        nearest = min(nearest, math.hypot(x + t * dx, y + t * dy))
+        x, y = end_x, end_y
+    return nearest
+
+
+def _distance_outside_managed_area_m(lat: float, lon: float) -> float | None:
+    """Distance beyond the nearest buffered harbor zone; zero anywhere inside the union."""
+    if lat == 0 or lon == 0 or not (-90 <= lat <= 90 and -180 <= lon <= 180):
+        return None
+    point_buffer = max(0.0, MANAGED_POINT_BUFFER_KM)
+    nearest_km = min((
+        _distance_km(lat, lon, area["lat"], area["lon"]) - area["radius_m"] / 1000 - point_buffer
+        for area in BUOY_AREAS + MAIN_BERTH_AREAS + OTHER_BERTH_AREAS
+    ), default=math.inf)
+    if nearest_km <= 0:
+        return 0.0
+    for areas, buffer_km in (
+        (ANCHORAGE_AREAS, MANAGED_ANCHORAGE_BUFFER_KM), (FAIRWAY_AREAS, MANAGED_FAIRWAY_BUFFER_KM),
+    ):
+        for area in areas:
+            coords = area["coords"]
+            if not coords:
+                continue
+            if point_in_polygon(lat, lon, coords):
+                return 0.0
+            distance_km = _polygon_edge_distance_km(lat, lon, coords) - max(0.0, buffer_km)
+            if distance_km <= 0:
+                return 0.0
+            nearest_km = min(nearest_km, distance_km)
+    return nearest_km * 1000 if math.isfinite(nearest_km) else None
+
+
 def managed_area_decision_from_lat_lon(lat: float, lon: float) -> Dict[str, Any]:
     if lat == 0 or lon == 0:
         return {
@@ -3333,6 +3383,7 @@ def _perform_legacy_ais_check_once(
 
 
 def _motion_notice(update, transition, snapshot):
+    # OUTER_DEPARTURE is written to the timeline and skipped before this formatter.
     zone = transition.area_id or snapshot["location"]
     zone_id = normalize_zone_id(zone)
     codes = {
@@ -3435,6 +3486,10 @@ def _active_motion_check(updates, watch, snapshots, baseline_pending, *, ais_cou
             _checkpoint_motion(update, now)
 
         for transition in update.events:
+            if transition.kind is EventKind.OUTER_DEPARTURE:
+                # The timeline records this event; it is not a separate FCM notification.
+                _checkpoint_motion(update, now)
+                continue
             record = TransitionRecord.for_event(update.identity, transition, "not_sent")
             if motion_persistence.has_transition(update.identity, record.id):
                 continue
@@ -3539,6 +3594,7 @@ def perform_ais_check_once(
         updates = motion_tracker.observe(
             ais_list, pilot_rows, watch, now,
             resolve_zone=resolve_zone_decision, quiet_names=set(snapshots).union(pending),
+            outside_managed_distance=_distance_outside_managed_area_m,
         )
         moved = [update for update in updates if update.events]
         if moved:

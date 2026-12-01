@@ -176,6 +176,90 @@ class MotionIntegrationTests(unittest.TestCase):
         self.assertEqual((state["lat"], state["lon"], state["speed"]), (BERTH_LAT, BERTH_LON, 0.1))
         self.assertEqual(state["mmsi"], MMSI)
 
+    def test_outer_departure_records_confirmation_in_ship_timeline_without_a_new_push(self):
+        self.register("phone-enabled")
+        berth = {"name": BERTH, "lat": BERTH_LAT, "lon": BERTH_LON, "radius_m": 100}
+
+        def ship_timeline_items():
+            response = self.client.get("/v2/ship-timeline", headers=HEADERS, query_string={"ship": SHIP_NAME})
+            self.assertEqual(response.status_code, 200)
+            return response.json["items"]
+
+        with patch.multiple(
+            server, ship_timeline=server.ShipTimeline(), BUOY_AREAS=[], MAIN_BERTH_AREAS=[berth],
+            OTHER_BERTH_AREAS=[], ANCHORAGE_AREAS=[], FAIRWAY_AREAS=[], MANAGED_POINT_BUFFER_KM=1.5,
+        ):
+            for minute, metres, speed in ((0, 0, 0), (1, 0, 0), (2, 22, 0.3), (3, 37, 0.5)):
+                self.auto_report(sample_ais(minute, metres, speed=speed))
+            self.assertEqual([item["kind"] for item in ship_timeline_items()], ["departure"])
+            self.auto_report(sample_ais(10, 1590, speed=12))
+            self.auto_report(sample_ais(12, 1850, speed=12))
+            self.auto_report(sample_ais(13, 1910, speed=12))
+            self.assertEqual([item["kind"] for item in ship_timeline_items()], ["departure"])
+
+            confirmation = self.auto_report(sample_ais(14, 1970, speed=12))
+            self.auto_report(sample_ais(14, 2200, speed=12))
+            self.auto_report(sample_ais(15, 2450, speed=12))
+            entries = ship_timeline_items()
+            self.assertCountEqual([item["kind"] for item in entries], ["departure", "outer_departure"])
+            observed = next(item for item in entries if item["kind"] == "outer_departure")
+            self.assertEqual(observed["at"], (FIRST_REPORT + timedelta(minutes=14)).astimezone(UTC).isoformat())
+            self.assertEqual(observed["source"], "ais")
+            self.assertEqual(confirmation["eventCount"], 0)
+            self.assertEqual([call.args[3]["eventType"] for call in self.fcm.call_args_list], ["departure_detected"])
+
+    def test_outer_boundary_distance_uses_polygon_edges_buffers_and_union(self):
+        north = BERTH_LAT
+        south = north - 0.02
+        polygon = {"name": "TEST AREA", "coords": [
+            (south, BERTH_LON - 0.03), (south, BERTH_LON + 0.03),
+            (north, BERTH_LON + 0.03), (north, BERTH_LON - 0.03),
+        ]}
+        outside_lat = north + degrees(2400 / 6_371_000)
+        with patch.multiple(
+            server, BUOY_AREAS=[], MAIN_BERTH_AREAS=[], OTHER_BERTH_AREAS=[],
+            ANCHORAGE_AREAS=[polygon], FAIRWAY_AREAS=[], MANAGED_ANCHORAGE_BUFFER_KM=2.0,
+        ):
+            self.assertAlmostEqual(server._distance_outside_managed_area_m(outside_lat, BERTH_LON), 400, places=1)
+            self.assertEqual(server._distance_outside_managed_area_m(north, BERTH_LON), 0)
+            self.assertEqual(server._distance_outside_managed_area_m(south + 0.01, BERTH_LON), 0)
+            buoy = {"name": "TEST BUOY", "lat": outside_lat, "lon": BERTH_LON, "radius_m": 100}
+            with patch.object(server, "BUOY_AREAS", [buoy]):
+                self.assertEqual(server._distance_outside_managed_area_m(outside_lat, BERTH_LON), 0)
+
+    def test_anchorage_departure_can_confirm_outer_passage_in_the_timeline_without_an_extra_push(self):
+        self.register("phone-enabled")
+        anchorage = {"name": "E2", "coords": [
+            (BERTH_LAT - 0.001, BERTH_LON - 0.001), (BERTH_LAT - 0.001, BERTH_LON + 0.001),
+            (BERTH_LAT + 0.001, BERTH_LON + 0.001), (BERTH_LAT + 0.001, BERTH_LON - 0.001),
+        ]}
+
+        with patch.multiple(
+            server, ship_timeline=server.ShipTimeline(), BUOY_AREAS=[], MAIN_BERTH_AREAS=[],
+            OTHER_BERTH_AREAS=[], ANCHORAGE_AREAS=[anchorage], FAIRWAY_AREAS=[], MANAGED_ANCHORAGE_BUFFER_KM=0.5,
+        ):
+            for minute, metres, speed in ((0, 0, 0), (1, 0, 0), (2, 270, 6), (3, 290, 6), (4, 930, 12)):
+                self.auto_report(sample_ais(minute, metres, speed=speed))
+            pending = self.client.get("/v2/ship-timeline", headers=HEADERS, query_string={"ship": SHIP_NAME})
+            self.assertEqual(pending.status_code, 200)
+            self.assertEqual([item["kind"] for item in pending.json["items"]], ["anchorage_departure"])
+
+            confirmation = self.auto_report(sample_ais(5, 990, speed=12))
+            self.auto_report(sample_ais(6, 1100, speed=12))
+            response = self.client.get("/v2/ship-timeline", headers=HEADERS, query_string={"ship": SHIP_NAME})
+            self.assertEqual(response.status_code, 200)
+            self.assertCountEqual([item["kind"] for item in response.json["items"]], ["anchorage_departure", "outer_departure"])
+            observed = next(item for item in response.json["items"] if item["kind"] == "outer_departure")
+            self.assertEqual(observed["at"], (FIRST_REPORT + timedelta(minutes=5)).astimezone(UTC).isoformat())
+            self.assertEqual(confirmation["eventCount"], 0)
+            self.fcm.assert_called_once()
+            self.assertTrue(self.fcm.call_args.args[3]["eventType"].startswith("departure_detected:"))
+
+    def test_health_identifies_the_outer_departure_server_version(self):
+        response = self.client.get("/health")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json["version"], "3.2.3-outer-departure")
+
     def test_turning_off_one_ship_leaves_the_other_ship_enabled_on_the_same_phone(self):
         other_ship = "SAMPLE WAVE"
         registered = self.client.post("/register-watch", headers=HEADERS, json={

@@ -118,6 +118,42 @@ def test_firestore_restores_confirmed_state_reference_and_delivery_status(delive
     assert firestore.writes[0][0] == STATE_COLLECTION
 
 
+def test_firestore_motion_documents_without_outer_departure_flag_restore_as_not_pending():
+    firestore = FakeFirestore()
+    store = FirestoreMotionStore(firestore)
+    record = stored_state("sent")
+    store.save_state(record)
+    [document] = firestore.docs.values()
+    document.pop("outerDeparturePending", None)
+
+    [restored] = FirestoreMotionStore(firestore).load_states()
+
+    assert restored.state.outer_departure_pending is False
+    assert restored == record
+
+
+@pytest.mark.parametrize("pending", [True, False])
+def test_outer_departure_status_survives_a_firestore_checkpoint_and_tracker_restart(pending):
+    firestore = FakeFirestore()
+    store = FirestoreMotionStore(firestore)
+    record = stored_state("sent")
+    state = MotionState(MotionPhase.DEPARTING, REPORTED_AT, outer_departure_pending=True)
+    writer = MotionPersistence(store)
+    writer.prepare(MotionTracker(), REPORTED_AT)
+    writer.checkpoint(record.identity, state, record.names, record.call_signs, REPORTED_AT)
+    if not pending:
+        completed = REPORTED_AT + timedelta(minutes=1)
+        state = replace(state, last_observed_at=completed, outer_departure_pending=False)
+        writer.checkpoint(record.identity, state, record.names, record.call_signs, completed)
+
+    [document] = firestore.docs.values()
+    assert document["outerDeparturePending"] is pending
+    restarted = MotionTracker()
+    MotionPersistence(FirestoreMotionStore(firestore)).prepare(restarted, REPORTED_AT + timedelta(minutes=2))
+
+    assert restarted.states[record.identity].outer_departure_pending is pending
+
+
 def test_transition_ids_use_the_actual_observation_instant_independently_of_delivery_status():
     utc_event = MotionEvent(EventKind.ANCHORED, REPORTED_AT, "M1")
     kst = timezone(timedelta(hours=9))

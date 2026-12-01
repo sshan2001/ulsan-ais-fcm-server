@@ -1,5 +1,6 @@
 """Pure AIS motion decisions. Zone classification and delivery are caller responsibilities."""
 
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from enum import StrEnum
@@ -27,6 +28,7 @@ class MotionPhase(StrEnum):
 
 class EventKind(StrEnum):
     OUTER_ARRIVAL = "outer_arrival"
+    OUTER_DEPARTURE = "outer_departure"
     BERTHED = "berthed"
     DEPARTURE = "departure"
     ANCHORED = "anchored"
@@ -43,6 +45,10 @@ _OUTWARD_CONFIRMATION_M = 5.0
 _POSITION_NOISE_M = 10.0
 _DISTANCE_EPSILON_M = 0.000001
 _SIGNAL_LOST_AFTER = timedelta(hours=24)
+_OUTER_DEPARTURE_MIN_DISTANCE_M = 300.0
+_OUTER_DEPARTURE_PROGRESS_M = 50.0
+_OUTER_DEPARTURE_CROSSING_WINDOW = timedelta(minutes=15)
+_OUTER_DEPARTURE_CONFIRMATION_WINDOW = timedelta(minutes=10)
 
 
 @dataclass(frozen=True)
@@ -54,6 +60,7 @@ class Observation:
     area: Area = Area.OPEN_WATER
     area_id: str | None = None
     length_m: float | None = None
+    outside_managed_distance_m: float | None = None  # Zero inside the monitored area.
 
     @property
     def position(self) -> Position:
@@ -76,6 +83,13 @@ class _Candidate:
 
 
 @dataclass(frozen=True)
+class _OuterDepartureEvidence:
+    last_distance_m: float
+    inside_at: datetime | None = None
+    outside: tuple[datetime, float] | None = None
+
+
+@dataclass(frozen=True)
 class MotionState:
     phase: MotionPhase
     last_observed_at: datetime
@@ -85,6 +99,8 @@ class MotionState:
     missing_since: datetime | None = None
     signal_lost_at: datetime | None = None
     _candidate: _Candidate | None = None
+    outer_departure_pending: bool = False
+    _outer_departure: _OuterDepartureEvidence | None = None
 
 
 def parse_ais_report_time(updt_tm: object) -> datetime | None:
@@ -236,8 +252,61 @@ def _advance_held(
     return replace(state, _candidate=_Candidate(phase, report.position)), ()
 
 
+def _advance_outer_departure(
+    previous: MotionState, state: MotionState, report: Observation, events: tuple[MotionEvent, ...],
+    on_evidence_dropped: Callable[[str], None] | None,
+) -> tuple[MotionState, tuple[MotionEvent, ...]]:
+    departed = any(event.kind in (EventKind.DEPARTURE, EventKind.ANCHORAGE_DEPARTURE) for event in events)
+    if not departed and not previous.outer_departure_pending:
+        return state, events
+    if state.phase in (MotionPhase.BERTHED, MotionPhase.ANCHORED):
+        if previous._outer_departure is not None and on_evidence_dropped is not None:
+            on_evidence_dropped("confirmed_stop")
+        return replace(state, outer_departure_pending=False, _outer_departure=None), events
+
+    # The voyage remains open through a fairway phase change, until a stop or a confirmed exit.
+    evidence = None if departed else previous._outer_departure
+    distance = report.outside_managed_distance_m
+    at = state.last_observed_at
+    if distance is None or not isfinite(distance) or distance < 0:
+        return replace(state, outer_departure_pending=True, _outer_departure=evidence), events
+
+    inside_at = evidence.inside_at if evidence is not None else None
+    outside = evidence.outside if evidence is not None else None
+    drop_reason = None
+    if distance == 0:
+        if outside is not None:
+            drop_reason = "returned_inside"
+        inside_at = at
+        outside = None
+    elif outside is not None:
+        first_at, first_distance = outside
+        if at - first_at > _OUTER_DEPARTURE_CONFIRMATION_WINDOW:
+            drop_reason = "confirmation_window_expired"
+            inside_at = None
+            outside = None
+        elif distance - first_distance >= _OUTER_DEPARTURE_PROGRESS_M - _DISTANCE_EPSILON_M:
+            event = MotionEvent(EventKind.OUTER_DEPARTURE, at)
+            return replace(state, outer_departure_pending=False, _outer_departure=None), (*events, event)
+    elif inside_at is not None and at - inside_at > _OUTER_DEPARTURE_CROSSING_WINDOW:
+        drop_reason = "inside_window_expired"
+        inside_at = None
+
+    # After a gap, an increase from the last valid distance can start a new candidate. It needs
+    # another fresh observation to confirm 50 m of travel from this point.
+    moving_outward = evidence is not None and distance - evidence.last_distance_m > _DISTANCE_EPSILON_M
+    if outside is None and distance >= _OUTER_DEPARTURE_MIN_DISTANCE_M - _DISTANCE_EPSILON_M:
+        if inside_at is not None or moving_outward:
+            outside = (at, distance)
+    if drop_reason is not None and on_evidence_dropped is not None:
+        on_evidence_dropped(drop_reason)
+    evidence = _OuterDepartureEvidence(distance, inside_at, outside)
+    return replace(state, outer_departure_pending=True, _outer_departure=evidence), events
+
+
 def advance_motion(
     state: MotionState | None, report: Observation, *, baseline: bool = False,
+    on_outer_evidence_dropped: Callable[[str], None] | None = None,
 ) -> tuple[MotionState | None, tuple[MotionEvent, ...]]:
     """Advance one ship only when its source reports a newer valid position."""
     observed_at = _as_utc(report.observed_at)
@@ -263,8 +332,10 @@ def advance_motion(
 
     updated = replace(state, last_observed_at=observed_at, missing_since=None)
     if updated.phase in (MotionPhase.BERTHED, MotionPhase.ANCHORED) and updated.reference_position is not None:
-        return _advance_held(updated, report, updated.reference_position)
-    return _advance_unheld(updated, report)
+        next_state, events = _advance_held(updated, report, updated.reference_position)
+    else:
+        next_state, events = _advance_unheld(updated, report)
+    return _advance_outer_departure(state, next_state, report, events, on_outer_evidence_dropped)
 
 
 def note_missing(

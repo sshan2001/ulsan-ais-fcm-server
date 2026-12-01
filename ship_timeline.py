@@ -1,6 +1,6 @@
 """Per-ship timeline (2026-11-30): what happened to each ship, and when.
 
-Motion events (outer_arrival, anchored, anchorage_departure, fairway_entered, berthed, departure)
+Motion events (outer_arrival, outer_departure, anchored, anchorage_departure, fairway_entered, berthed, departure)
 and pilot forecast changes (pilot_planned = a dated plan first appears, pilot_pob = its status turns P.O.B)
 are kept per ship for 180 days, at most 500 entries, in memory and in Firestore `ship_timeline_v1`
 (one document per ship, read lazily per ship).
