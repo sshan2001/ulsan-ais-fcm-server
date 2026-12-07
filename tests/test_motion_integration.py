@@ -111,6 +111,11 @@ class MotionIntegrationTests(unittest.TestCase):
         })
         return response.json
 
+    def timeline_items(self):
+        response = self.client.get("/v2/ship-timeline", headers=HEADERS, query_string={"ship": SHIP_NAME})
+        self.assertEqual(response.status_code, 200)
+        return response.json["items"]
+
     def test_active_auto_cycle_records_one_departure_after_a_new_report_for_unmuted_device(self):
         self.register("phone-enabled")
         self.register("phone-muted")
@@ -175,6 +180,96 @@ class MotionIntegrationTests(unittest.TestCase):
         state = self.client.get("/ais-state", headers=HEADERS).json["state"][SHIP_NAME]
         self.assertEqual((state["lat"], state["lon"], state["speed"]), (BERTH_LAT, BERTH_LON, 0.1))
         self.assertEqual(state["mmsi"], MMSI)
+
+    def test_low_speed_e2_position_fluctuation_does_not_record_departure_or_reanchoring(self):
+        self.register("phone-enabled")
+        anchorage = {"name": "E2", "coords": [
+            (BERTH_LAT - 0.01, BERTH_LON - 0.01), (BERTH_LAT - 0.01, BERTH_LON + 0.01),
+            (BERTH_LAT + 0.01, BERTH_LON + 0.01), (BERTH_LAT + 0.01, BERTH_LON - 0.01),
+        ]}
+
+        with patch.multiple(
+            server, ship_timeline=server.ShipTimeline(), BUOY_AREAS=[], MAIN_BERTH_AREAS=[],
+            OTHER_BERTH_AREAS=[], ANCHORAGE_AREAS=[anchorage], FAIRWAY_AREAS=[],
+        ):
+            # Synthetic boundary fluctuation, not a replay of the unavailable first PACIFIC GAS fix.
+            observations = (
+                (0, 0, 0), (1, 0, 0), (2, 251, 0.1), (3, 260.1, 0.1), (4, 264.2, 0.1),
+                (12, 0, 0.1), (15, 1, 0.1),  # Nine and twelve minutes after the false departure.
+                (16, 252, 0.1), (17, 264.2, 0.1), (26, 0, 0.1), (29, 1, 0.1),
+            )
+            results = [self.auto_report(sample_ais(minute, metres, speed=speed))
+                       for minute, metres, speed in observations]
+
+            self.assertEqual(sum(result["eventCount"] for result in results), 0)
+            self.fcm.assert_not_called()
+            self.assertEqual(self.history("phone-enabled")["recentHistory"], [])
+            self.assertEqual(self.timeline_items(), [])
+            state = server.motion_tracker.states[MMSI]
+            self.assertEqual(state.phase, MotionPhase.ANCHORED)
+            self.assertAlmostEqual(state.reference_position[0], BERTH_LAT)
+            self.assertAlmostEqual(state.reference_position[1], BERTH_LON)
+
+    def test_same_e2_slow_departure_requires_three_new_reports_and_forty_metres_of_progress(self):
+        self.register("phone-enabled")
+        anchorage = {"name": "E2", "coords": [
+            (BERTH_LAT - 0.01, BERTH_LON - 0.01), (BERTH_LAT - 0.01, BERTH_LON + 0.01),
+            (BERTH_LAT + 0.01, BERTH_LON + 0.01), (BERTH_LAT + 0.01, BERTH_LON - 0.01),
+        ]}
+
+        with patch.multiple(
+            server, ship_timeline=server.ShipTimeline(), BUOY_AREAS=[], MAIN_BERTH_AREAS=[],
+            OTHER_BERTH_AREAS=[], ANCHORAGE_AREAS=[anchorage], FAIRWAY_AREAS=[],
+        ):
+            for minute, metres, speed in ((0, 0, 0), (1, 0, 0), (2, 270, 0.4), (3, 290, 0.4)):
+                self.assertEqual(self.auto_report(sample_ais(minute, metres, speed=speed))["eventCount"], 0)
+            self.fcm.assert_not_called()
+            self.assertEqual(self.history("phone-enabled")["recentHistory"], [])
+            self.assertEqual(self.timeline_items(), [])
+
+            confirmation = self.auto_report(sample_ais(4, 310, speed=0.5))
+            self.auto_report(sample_ais(4, 335, speed=0.5))
+            self.auto_report(sample_ais(5, 335, speed=0.5))
+            self.assertEqual(confirmation["eventCount"], 1)
+            self.fcm.assert_called_once()
+            targets, _, _, payload = self.fcm.call_args.args
+            self.assertEqual(list(targets), ["phone-enabled"])
+            self.assertTrue(payload["eventType"].startswith("departure_detected:"))
+            event_time = (FIRST_REPORT + timedelta(minutes=4)).astimezone(UTC).isoformat()
+            self.assertEqual(payload["eventTime"], event_time)
+            history = self.history("phone-enabled")
+            self.assertEqual(history["historyCount"], 1)
+            self.assertEqual(history["recentHistory"][0]["time"], event_time)
+            self.assertEqual([item["kind"] for item in self.timeline_items()], ["anchorage_departure"])
+            self.assertEqual(self.timeline_items()[0]["at"], event_time)
+            self.assertEqual(server.motion_tracker.states[MMSI].phase, MotionPhase.APPROACH)
+
+    def test_actual_t_s_berth_records_berthing_and_one_slow_departure(self):
+        self.register("phone-enabled")
+        latitude, longitude = 35.438750, 129.378110
+        berth_name = "울산신항 신항남방파제 T/S부두"
+        self.assertEqual(server.resolve_zone_decision(latitude, longitude)["zoneType"], "berth")
+        self.assertEqual(server.resolve_zone_decision(latitude, longitude)["selectedZone"], berth_name)
+
+        with patch.object(server, "ship_timeline", server.ShipTimeline()):
+            for minute, metres, speed in (
+                (0, 0, 2), (1, 0, 0), (2, 0, 0),
+                (3, 8, 0.1), (4, 15, 0.1),
+                (5, 22, 0.3), (6, 37, 0.5), (7, 55, 0.5),
+            ):
+                row = sample_ais(minute, speed=speed)
+                row.update(lat=latitude + degrees(metres / 6_371_000), lot=longitude)
+                self.auto_report(row)
+
+            self.assertEqual(
+                [call.args[3]["eventType"].split(":")[0] for call in self.fcm.call_args_list],
+                ["berth_completed", "departure_detected"],
+            )
+            event_time = (FIRST_REPORT + timedelta(minutes=6)).astimezone(UTC).isoformat()
+            self.assertEqual(self.fcm.call_args.args[3]["eventTime"], event_time)
+            self.assertEqual(self.history("phone-enabled")["historyCount"], 2)
+            self.assertCountEqual([item["kind"] for item in self.timeline_items()], ["berthed", "departure"])
+            self.assertEqual(server.motion_tracker.states[MMSI].phase, MotionPhase.DEPARTING)
 
     def test_outer_departure_records_confirmation_in_ship_timeline_without_a_new_push(self):
         self.register("phone-enabled")
@@ -255,10 +350,10 @@ class MotionIntegrationTests(unittest.TestCase):
             self.fcm.assert_called_once()
             self.assertTrue(self.fcm.call_args.args[3]["eventType"].startswith("departure_detected:"))
 
-    def test_health_identifies_the_outer_departure_server_version(self):
+    def test_health_identifies_the_anchorage_departure_server_version(self):
         response = self.client.get("/health")
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json["version"], "3.2.4-outer-departure-guard")
+        self.assertEqual(response.json["version"], "3.2.5-anchorage-departure-confirmation")
 
     def test_turning_off_one_ship_leaves_the_other_ship_enabled_on_the_same_phone(self):
         other_ship = "SAMPLE WAVE"

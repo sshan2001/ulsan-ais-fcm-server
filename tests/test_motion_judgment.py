@@ -254,10 +254,84 @@ def test_anchor_swing_does_not_repeat_alerts_or_move_the_anchor_reference():
     assert events == []
     assert state.phase == MotionPhase.ANCHORED
     state, events = play(state, report(8, 300, speed=0.5))
+    assert events == []
+    state, events = play(state, report(9, 312, speed=0.5))
     assert kinds(events) == [EventKind.ANCHORAGE_DEPARTURE]
     assert events[0].area_id == "E2"
-    _, events = play(state, report(9, 350, speed=0.5))
+    _, events = play(state, report(10, 350, speed=0.5))
     assert not events
+
+
+def test_slow_swing_just_outside_anchor_radius_does_not_create_repeated_events():
+    state, _ = play(None, anchored_report(0), anchored_report(3))
+    reference = state.reference_position
+
+    # PACIFIC GAS-like excursions followed by another stationary pair in E2.
+    state, events = play(
+        state,
+        anchored_report(10, 254.8, speed=0.1),
+        anchored_report(13, 260.1, speed=0.1),
+        anchored_report(19, 250.7),
+        anchored_report(25, 249.8),
+        anchored_report(31, 505.2, speed=0.1),
+        anchored_report(34, 514.45, speed=0.1),
+        anchored_report(40, 499.1, speed=0.1),
+        anchored_report(43, 498.65, speed=0.1),
+    )
+
+    assert events == []
+    assert state.phase is MotionPhase.ANCHORED
+    assert state.reference_position == reference
+    assert not state.outer_departure_pending
+
+
+def test_tangential_movement_alone_does_not_confirm_anchorage_departure():
+    state, _ = play(None, anchored_report(0), anchored_report(1))
+    state, events = play(
+        state,
+        anchored_report(2, 270, speed=0.7),
+        anchored_report(3, 270, east=18, speed=0.7),
+        anchored_report(4, 270, east=36, speed=0.7),
+    )
+    assert events == []
+    assert state.phase is MotionPhase.ANCHORED
+
+
+def test_anchorage_departure_accumulates_small_steps_at_ordinary_speed():
+    state, _ = play(None, anchored_report(0), anchored_report(1))
+    state, events = play(
+        state, anchored_report(2, 260, speed=0.8), anchored_report(2.12, 263, speed=0.8),
+    )
+    assert events == []
+
+    _, events = play(state, anchored_report(2.24, 266, speed=0.8))
+    assert kinds(events) == [EventKind.ANCHORAGE_DEPARTURE]
+
+
+def test_anchorage_departure_restarts_after_old_candidate_expires():
+    state, _ = play(None, anchored_report(0), anchored_report(1))
+    state, events = play(
+        state, anchored_report(2, 270, speed=1.2), anchored_report(13, 321, speed=1.2),
+    )
+    assert events == []
+    assert state.phase is MotionPhase.ANCHORED
+
+    _, events = play(state, anchored_report(14, 335, speed=1.2))
+    assert kinds(events) == [EventKind.ANCHORAGE_DEPARTURE]
+
+
+def test_slow_anchorage_departure_can_use_continuing_movement_in_fairway():
+    state, _ = play(None, anchored_report(0), anchored_report(1))
+    state, events = play(
+        state,
+        anchored_report(2, 270, speed=0.3),
+        report(3, 284, speed=0.3, area=Area.FAIRWAY, area_id="F1"),
+    )
+    assert events == []
+    state, events = play(state, report(4, 300, speed=0.3, area=Area.FAIRWAY, area_id="F1"))
+    assert kinds(events) == [EventKind.ANCHORAGE_DEPARTURE]
+    _, events = play(state, report(5, 321, speed=0.3, area=Area.FAIRWAY, area_id="F1"))
+    assert kinds(events) == [EventKind.FAIRWAY_ENTERED]
 
 
 @pytest.mark.parametrize(
@@ -268,12 +342,12 @@ def test_anchorage_radius_uses_length_and_limits(length_m, inside, outside):
     state, _ = play(None, anchored_report(0, length_m=length_m), anchored_report(1, length_m=length_m))
     state, events = play(
         state,
-        report(2, inside - 15, speed=0.4),
-        report(3, inside, speed=0.5),
+        report(2, inside - 15, speed=2),
+        report(3, inside, speed=2),
     )
     assert events == []
     assert state.phase == MotionPhase.ANCHORED
-    _, events = play(state, report(4, outside, speed=0.4), report(5, outside + 20, speed=0.5))
+    _, events = play(state, report(4, outside, speed=2), report(5, outside + 20, speed=2))
     assert kinds(events) == [EventKind.ANCHORAGE_DEPARTURE]
 
 
@@ -281,10 +355,15 @@ def test_leaving_same_anchorage_at_low_speed_does_not_report_anchoring_again():
     state, _ = play(None, anchored_report(0), anchored_report(1))
     state, events = play(
         state, anchored_report(2, 270, speed=0.4), anchored_report(3, 290, speed=0.4),
-        anchored_report(4, 304, speed=0.4), anchored_report(5, 319, speed=0.5),
+        anchored_report(4, 304, speed=0.4),
     )
+    assert state.phase == MotionPhase.ANCHORED
+    assert events == []
+
+    state, events = play(state, anchored_report(5, 319, speed=0.5), anchored_report(6, 335, speed=0.5))
     assert state.phase == MotionPhase.APPROACH
     assert kinds(events) == [EventKind.ANCHORAGE_DEPARTURE]
+    assert events[0].observed_at == BASE_TIME + timedelta(minutes=5)
 
 
 def test_fairway_entry_alerts_once_during_continuing_fairway_movement():

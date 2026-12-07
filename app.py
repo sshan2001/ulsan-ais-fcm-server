@@ -63,7 +63,7 @@ motion_cycle_lock = threading.Lock()
 berthing_learner = BerthingLearner()
 berthing_lock = threading.Lock()
 
-SERVER_VERSION = "3.2.4-outer-departure-guard"
+SERVER_VERSION = "3.2.5-anchorage-departure-confirmation"
 SERVER_STARTED_AT = datetime.now(timezone.utc).isoformat()
 
 MANAGED_POINT_BUFFER_KM = float(os.environ.get("ULSAN_MANAGED_POINT_BUFFER_KM", "1.5"))

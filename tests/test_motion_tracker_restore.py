@@ -54,7 +54,8 @@ def test_restore_discards_unconfirmed_candidate_and_keeps_confirmed_anchor():
     [anchored] = observe(original, [report(1)], 1, zone="anchorage")
     assert anchored.state.phase is MotionPhase.ANCHORED
     assert anchored.events == ()
-    [first_outside] = observe(original, [report(2, metres_north=260, speed=0.2)], 2, zone="anchorage")
+    [first_outside] = observe(original, [report(2, metres_north=260, speed=0.4)], 2, zone="anchorage")
+    assert first_outside.events == ()
     restarted = MotionTracker()
     restarted.restore(
         MMSI, first_outside.state, names=anchored.names, call_signs=anchored.call_signs,
@@ -64,7 +65,10 @@ def test_restore_discards_unconfirmed_candidate_and_keeps_confirmed_anchor():
     [after_restart] = observe(restarted, [report(3, metres_north=270, speed=0.4)], 3, zone="anchorage")
     assert after_restart.state.phase is MotionPhase.ANCHORED
     assert after_restart.events == ()
-    [departure] = observe(restarted, [report(4, metres_north=280, speed=0.5)], 4, zone="anchorage")
+    [second_outside] = observe(restarted, [report(4, metres_north=302, speed=0.5)], 4, zone="anchorage")
+    assert second_outside.state.phase is MotionPhase.ANCHORED
+    assert second_outside.events == ()
+    [departure] = observe(restarted, [report(5, metres_north=316, speed=0.5)], 5, zone="anchorage")
     assert [event.kind for event in departure.events] == [EventKind.ANCHORAGE_DEPARTURE]
 
 

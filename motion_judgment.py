@@ -45,6 +45,9 @@ _OUTWARD_CONFIRMATION_M = 5.0
 _POSITION_NOISE_M = 10.0
 _DISTANCE_EPSILON_M = 0.000001
 _SIGNAL_LOST_AFTER = timedelta(hours=24)
+_ANCHORAGE_DEPARTURE_MAX_AGE = timedelta(minutes=10)
+_SLOW_ANCHORAGE_DEPARTURE_REPORTS = 3
+_SLOW_ANCHORAGE_DEPARTURE_PROGRESS_M = 40.0
 _OUTER_DEPARTURE_MIN_DISTANCE_M = 300.0
 _OUTER_DEPARTURE_PROGRESS_M = 50.0
 _OUTER_DEPARTURE_CROSSING_WINDOW = timedelta(minutes=15)
@@ -79,11 +82,22 @@ class MotionEvent:
 
 
 @dataclass(frozen=True)
+class _AnchorageDepartureEvidence:
+    first_at: datetime
+    first_distance_m: float
+    last_distance_m: float
+    reports: int
+    fast_start_distance_m: float | None
+    in_fairway: bool
+
+
+@dataclass(frozen=True)
 class _Candidate:
     phase: MotionPhase
     position: Position
     area_id: str | None = None
     quiet: bool = False
+    anchorage_departure: _AnchorageDepartureEvidence | None = None
 
 
 @dataclass(frozen=True)
@@ -212,6 +226,64 @@ def _advance_unheld(
     return replace(state, _candidate=None), ()
 
 
+def _check_anchorage_departure(
+    state: MotionState, report: Observation, distance: float,
+) -> tuple[MotionState, bool]:
+    speed = report.speed_knots
+    if speed is None or not isfinite(speed) or speed <= 0:
+        return replace(state, _candidate=None), False
+
+    at = state.last_observed_at
+    fast_start_distance_m = distance if speed > _STOPPED_MAX_KNOTS else None
+    in_fairway = report.area is Area.FAIRWAY
+    previous = state._candidate.anchorage_departure if state._candidate is not None else None
+    evidence = _AnchorageDepartureEvidence(at, distance, distance, 1, fast_start_distance_m, in_fairway)
+    if previous is not None and at - previous.first_at <= _ANCHORAGE_DEPARTURE_MAX_AGE:
+        progress = distance - previous.last_distance_m
+        if progress > _DISTANCE_EPSILON_M:
+            # Measure how much farther the ship is from its confirmed anchorage position.
+            fast_departure = False
+            if fast_start_distance_m is not None and previous.fast_start_distance_m is not None:
+                fast_start_distance_m = previous.fast_start_distance_m
+                fast_departure = distance - fast_start_distance_m >= _OUTWARD_CONFIRMATION_M - _DISTANCE_EPSILON_M
+            fairway_departure = (
+                in_fairway and previous.in_fairway and progress >= _POSITION_NOISE_M - _DISTANCE_EPSILON_M
+            )
+            slow_departure = (
+                previous.reports + 1 >= _SLOW_ANCHORAGE_DEPARTURE_REPORTS
+                and distance - previous.first_distance_m >= _SLOW_ANCHORAGE_DEPARTURE_PROGRESS_M - _DISTANCE_EPSILON_M
+            )
+            if fast_departure or fairway_departure or slow_departure:
+                return state, True
+            evidence = replace(
+                previous, last_distance_m=distance, reports=previous.reports + 1,
+                fast_start_distance_m=fast_start_distance_m, in_fairway=in_fairway,
+            )
+    candidate = _Candidate(MotionPhase.APPROACH, report.position, anchorage_departure=evidence)
+    return replace(state, _candidate=candidate), False
+
+
+def _confirm_held_departure(
+    state: MotionState, report: Observation, reference: Position,
+) -> tuple[MotionState, tuple[MotionEvent, ...]]:
+    berth = state.phase is MotionPhase.BERTHED
+    event = MotionEvent(
+        EventKind.DEPARTURE if berth else EventKind.ANCHORAGE_DEPARTURE,
+        state.last_observed_at,
+        state.area_id,
+    )
+    departed = MotionState(
+        MotionPhase.DEPARTING if berth else MotionPhase.APPROACH,
+        state.last_observed_at,
+        reference_position=reference,
+        area_id=state.area_id,
+        anchorage_radius_m=state.anchorage_radius_m,
+    )
+    # This report can start a fairway candidate. It cannot confirm a second event.
+    next_state, _ = _advance_unheld(departed, report)
+    return next_state, (event,)
+
+
 def _advance_held(
     state: MotionState, report: Observation, reference: Position,
 ) -> tuple[MotionState, tuple[MotionEvent, ...]]:
@@ -225,7 +297,10 @@ def _advance_held(
     if not outside:
         return replace(state, _candidate=None), ()
 
-    phase = MotionPhase.DEPARTING if berth else MotionPhase.APPROACH
+    if not berth:
+        checked, confirmed = _check_anchorage_departure(state, report, distance)
+        return _confirm_held_departure(checked, report, reference) if confirmed else (checked, ())
+
     candidate = state._candidate
     if candidate is not None:
         previous_distance = _distance_m(reference, candidate.position)
@@ -236,25 +311,11 @@ def _advance_held(
             and _distance_m(candidate.position, report.position) >= _POSITION_NOISE_M
         )
         if farther or moving_outside:
-            event = MotionEvent(
-                EventKind.DEPARTURE if berth else EventKind.ANCHORAGE_DEPARTURE,
-                state.last_observed_at,
-                state.area_id,
-            )
-            departed = MotionState(
-                phase,
-                state.last_observed_at,
-                reference_position=reference,
-                area_id=state.area_id,
-                anchorage_radius_m=state.anchorage_radius_m,
-            )
-            # This report can start a fairway candidate. It cannot confirm a second event.
-            next_state, _ = _advance_unheld(departed, report)
-            return next_state, (event,)
+            return _confirm_held_departure(state, report, reference)
         if progress >= -_DISTANCE_EPSILON_M:
             # Preserve the first outside fix so small, genuine progress accumulates.
             return state, ()
-    return replace(state, _candidate=_Candidate(phase, report.position)), ()
+    return replace(state, _candidate=_Candidate(MotionPhase.DEPARTING, report.position)), ()
 
 
 def _advance_outer_departure(
