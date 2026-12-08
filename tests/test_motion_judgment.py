@@ -412,3 +412,32 @@ def test_missing_position_does_not_count_as_a_detection():
     state, events = play(None, placeholder)
     assert state is None
     assert not events
+
+
+def _lost_at_anchor():
+    state, events = play(None, report(0, -500, speed=3), anchored_report(1), anchored_report(2))
+    assert state.phase == MotionPhase.ANCHORED
+    missing_since = BASE_TIME + timedelta(minutes=3)
+    state = note_missing(state, missing_since, feed_succeeded=True)
+    state = note_missing(state, missing_since + timedelta(hours=24), feed_succeeded=True)
+    assert state.phase == MotionPhase.SIGNAL_LOST
+    return state
+
+
+def test_signal_returning_at_the_same_anchor_spot_is_not_a_new_arrival():
+    lost = _lost_at_anchor()
+    state, events = play(lost, anchored_report(3 * 24 * 60, 40, speed=0.1))
+    assert not events
+    assert state.phase == MotionPhase.ANCHORED
+    assert state.signal_lost_at is None
+    assert state.held_before_loss is None
+    # It keeps judging from the old anchor spot, so a later real departure is still noticed.
+    assert state.reference_position == pytest.approx((BASE_LAT, BASE_LON))
+
+
+def test_signal_returning_away_from_the_old_anchor_spot_is_a_new_arrival():
+    lost = _lost_at_anchor()
+    _, events = play(lost, anchored_report(3 * 24 * 60, 2000))
+    assert kinds(events)[0] == EventKind.OUTER_ARRIVAL
+    _, events = play(lost, anchored_report(3 * 24 * 60, 40, speed=4))
+    assert kinds(events)[0] == EventKind.OUTER_ARRIVAL

@@ -332,3 +332,22 @@ def test_trip_writes_retry_without_creating_a_second_sample():
     restarted = MotionPersistence(store)
     assert restarted.prepare(MotionTracker(), REPORTED_AT + timedelta(minutes=6)) == (learned,)
     assert restarted.prepare(MotionTracker(), REPORTED_AT + timedelta(minutes=7)) == ()
+
+
+def test_stop_remembered_through_signal_loss_round_trips():
+    from datetime import UTC, datetime
+
+    from motion_judgment import MotionPhase, MotionState
+    from motion_storage import StoredMotion, _decode_state, _encode_state
+
+    at = datetime(2026, 12, 4, 6, 0, tzinfo=UTC)
+    state = MotionState(
+        MotionPhase.SIGNAL_LOST, at, reference_position=(35.4, 129.5), area_id="E1",
+        missing_since=at, signal_lost_at=at, held_before_loss=MotionPhase.ANCHORED,
+    )
+    restored = _decode_state(_encode_state(StoredMotion(identity="900000101", state=state))).state
+    assert restored.held_before_loss is MotionPhase.ANCHORED
+    assert restored.reference_position == (35.4, 129.5)
+    old = _encode_state(StoredMotion(identity="900000101", state=state))
+    del old["heldBeforeLoss"]
+    assert _decode_state(old).state.held_before_loss is None

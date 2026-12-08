@@ -120,6 +120,8 @@ class MotionState:
     outer_departure_pending: bool = False
     _outer_departure: _OuterDepartureEvidence | None = None
     outer_departure_since: datetime | None = None
+    # A berth or anchorage stop the ship held when its signal was lost; its spot stays in reference_position.
+    held_before_loss: MotionPhase | None = None
 
 
 def parse_ais_report_time(updt_tm: object) -> datetime | None:
@@ -403,6 +405,20 @@ def advance_motion(
     ):
         return state, ()
 
+    if (
+        state is not None and state.phase is MotionPhase.SIGNAL_LOST
+        and state.held_before_loss is not None and state.reference_position is not None
+        and _stop_phase(report) is state.held_before_loss and report.area_id == state.area_id
+    ):
+        radius = _BERTH_RADIUS_M if state.held_before_loss is MotionPhase.BERTHED else state.anchorage_radius_m
+        if _distance_m(state.reference_position, report.position) <= radius + _DISTANCE_EPSILON_M:
+            # Still stopped at the same spot: the signal came back, the ship did not arrive again.
+            resumed = MotionState(
+                state.held_before_loss, observed_at, reference_position=state.reference_position,
+                area_id=state.area_id, anchorage_radius_m=state.anchorage_radius_m,
+            )
+            return resumed, ()
+
     if state is None or state.phase is MotionPhase.SIGNAL_LOST:
         initial = MotionState(MotionPhase.APPROACH, observed_at)
         next_state, _ = _advance_unheld(initial, report, quiet_stop=baseline)
@@ -432,8 +448,15 @@ def note_missing(
     if when < since:
         return state
     if when - since >= _SIGNAL_LOST_AFTER:
-        return MotionState(
+        lost = MotionState(
             MotionPhase.SIGNAL_LOST, state.last_observed_at,
             missing_since=since, signal_lost_at=when,
         )
+        if state.phase in (MotionPhase.BERTHED, MotionPhase.ANCHORED) and state.reference_position is not None:
+            # A ship can sit at anchor with its AIS silent for days. Remember where it was.
+            lost = replace(
+                lost, reference_position=state.reference_position, area_id=state.area_id,
+                anchorage_radius_m=state.anchorage_radius_m, held_before_loss=state.phase,
+            )
+        return lost
     return replace(state, missing_since=since, _candidate=None)

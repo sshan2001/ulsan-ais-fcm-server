@@ -85,6 +85,7 @@ def _encode_state(record: StoredMotion) -> dict:
         "missingSince": _optional_utc(state.missing_since),
         "signalLostAt": _optional_utc(state.signal_lost_at),
         "outerDeparturePending": state.outer_departure_pending,
+        "heldBeforeLoss": None if state.held_before_loss is None else state.held_before_loss.value,
         "names": list(record.names),
         "callSigns": list(record.call_signs),
         "transitions": [{
@@ -108,6 +109,10 @@ def _decode_state(data: dict) -> StoredMotion:
         position = (float(lat), float(lon))
     elif phase in (MotionPhase.BERTHED, MotionPhase.ANCHORED):
         raise ValueError("missing reference position for a stopped ship")
+    held = data.get("heldBeforeLoss")
+    held_before_loss = MotionPhase(held) if held in (MotionPhase.BERTHED.value, MotionPhase.ANCHORED.value) else None
+    if position is None:
+        held_before_loss = None
     radius = float(data.get("anchorageRadiusM", 250.0))
     if not isfinite(radius) or radius <= 0:
         raise ValueError("invalid anchorage radius")
@@ -121,6 +126,7 @@ def _decode_state(data: dict) -> StoredMotion:
             area_id=data.get("areaId"), anchorage_radius_m=radius,
             missing_since=_optional_utc(data.get("missingSince")), signal_lost_at=_optional_utc(data.get("signalLostAt")),
             outer_departure_pending=data.get("outerDeparturePending") is True,
+            held_before_loss=held_before_loss,
         ),
         names=tuple(name for name in data.get("names", []) or [] if isinstance(name, str)),
         call_signs=tuple(sign for sign in data.get("callSigns", []) or [] if isinstance(sign, str)),

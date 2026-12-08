@@ -350,10 +350,10 @@ class MotionIntegrationTests(unittest.TestCase):
             self.fcm.assert_called_once()
             self.assertTrue(self.fcm.call_args.args[3]["eventType"].startswith("departure_detected:"))
 
-    def test_health_identifies_the_anchorage_departure_server_version(self):
+    def test_health_identifies_the_server_version(self):
         response = self.client.get("/health")
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json["version"], "3.2.5-anchorage-departure-confirmation")
+        self.assertEqual(response.json["version"], "3.2.6-signal-return-at-anchor")
 
     def test_turning_off_one_ship_leaves_the_other_ship_enabled_on_the_same_phone(self):
         other_ship = "SAMPLE WAVE"
