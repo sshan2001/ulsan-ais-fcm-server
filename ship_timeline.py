@@ -11,14 +11,16 @@ are kept per ship for 180 days, at most 500 entries, in memory and in Firestore 
 - All state is guarded by one lock; Firestore I/O happens outside it.
 """
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
 from hashlib import sha256
 import logging
 import threading
 from typing import Callable, Iterable, Protocol
 
-from motion_judgment import MotionEvent
+from mooring import BY_LABEL
+from motion_integration import MotionUpdate
+from motion_judgment import EventKind, MotionEvent, Observation, _distance_m
 
 _LOG = logging.getLogger(__name__)
 _COLLECTION = "ship_timeline_v1"
@@ -28,6 +30,38 @@ _RETRY_DELAY = timedelta(minutes=5)
 _RPC_TIMEOUT = 2.0
 _KST = timedelta(hours=9)
 _ROW_FORGET = timedelta(hours=12)  # a board row unseen this long is forgotten (memory bound)
+_EVIDENCE_WINDOW = timedelta(minutes=10)
+
+
+def _fix(report: Observation, reference: tuple[float, float]) -> dict:
+    return {
+        "at": report.observed_at.astimezone(UTC).isoformat(),
+        "lat": report.lat, "lon": report.lon, "speed": report.speed_knots,
+        "course": report.course_degrees, "area": report.area_id,
+        "distanceM": round(_distance_m(reference, report.position), 1),
+    }
+
+
+def _decision_evidence(update: MotionUpdate, event: MotionEvent) -> dict | None:
+    if event.kind not in (EventKind.DEPARTURE, EventKind.BERTHED) or "T/S" in (event.area_id or ""):
+        return None
+    state = update.previous if event.kind is EventKind.DEPARTURE else update.state
+    if not state or not state.reference_position:
+        return None
+    buoy = BY_LABEL.get(event.area_id)
+    reference = buoy.center if buoy else state.reference_position
+    evidence = {
+        "reason": event.reason or ("buoy_stopped" if buoy else "berth_stopped"),
+        "reference": list(reference), "buoyRadiusM": state.buoy_radius_m,
+        "before": [_fix(p, reference) for p in update.prior_fixes
+                   if timedelta(0) < event.observed_at - p.observed_at <= _EVIDENCE_WINDOW],
+        "confirmed": _fix(update.observation, reference),
+    }
+    if event.outward_start:
+        at, distance, reports = event.outward_start
+        evidence["outwardStart"] = {"at": at.astimezone(UTC).isoformat(),
+                                    "distanceM": round(distance, 1), "reports": reports}
+    return evidence
 
 
 def ship_key(name: object) -> str:
@@ -68,6 +102,13 @@ class TimelineEntry:
     origin: str = ""
     destination: str = ""
     date: str = ""  # pilot plans: KST date of the plan
+    evidence: dict | None = None  # Internal only. Never expose raw fixes in the timeline API.
+
+    def storage_json(self) -> dict:
+        item = self.to_json()
+        if self.evidence is not None:
+            item["evidence"] = self.evidence
+        return item
 
     def to_json(self) -> dict:
         return {
@@ -86,6 +127,7 @@ class TimelineEntry:
             source=str(data.get("source") or "ais"), planned=str(data.get("planned") or ""),
             origin=str(data.get("from") or ""), destination=str(data.get("to") or ""),
             date=str(data.get("date") or ""),
+            evidence=data["evidence"] if isinstance(data.get("evidence"), dict) else None,
         )
 
     @property
@@ -143,6 +185,8 @@ class ShipTimeline:
         self._versions: dict[str, int] = {}
         self._dirty: set[str] = set()
         self._loaded: set[str] = set()
+        # Only confirmed events wait for a single follow-up fix, keyed by vessel identity.
+        self._followups: dict[str, tuple[str, tuple, datetime]] = {}
         # Board rows already seen: (ship key, date, time, from, to) -> (was P.O.B, last seen).
         self._pilot_rows: dict[tuple[str, str, str, str, str], tuple[bool, datetime]] = {}
 
@@ -221,7 +265,37 @@ class ShipTimeline:
         self._names.setdefault(key, name.strip())
         self._touch(key)
 
-    def record_motion(self, ship_name: str, events: Iterable[MotionEvent], now: datetime) -> None:
+    def record_updates(self, updates: Iterable[MotionUpdate], now: datetime) -> None:
+        with self._lock:
+            self._followups = {i: pending for i, pending in self._followups.items() if now <= pending[2]}
+        for update in updates:
+            # Legacy event-only producers have no usable raw AIS evidence.
+            context = update if isinstance(update, MotionUpdate) else None
+            if context:
+                self._attach_next_fix(context)
+            if update.events:
+                self.record_motion(update.ship_name, update.events, now, update=context)
+
+    def _attach_next_fix(self, update: MotionUpdate) -> None:
+        with self._lock:
+            pending = self._followups.pop(update.identity, None)
+            if not pending:
+                return
+            key, identity, _ = pending
+            entries = self._entries.get(key, [])
+            for i in range(len(entries) - 1, -1, -1):
+                entry = entries[i]
+                if entry.identity != identity or not entry.evidence:
+                    continue
+                elapsed = update.observation.observed_at - entry.at
+                if timedelta(0) < elapsed <= _EVIDENCE_WINDOW:
+                    fix = _fix(update.observation, tuple(entry.evidence["reference"]))
+                    entries[i] = replace(entry, evidence={**entry.evidence, "after": fix})
+                    self._touch(key)
+                return
+
+    def record_motion(self, ship_name: str, events: Iterable[MotionEvent], now: datetime,
+                      *, update: MotionUpdate | None = None) -> None:
         events = list(events)
         key = ship_key(ship_name)
         if not key or not events:
@@ -230,7 +304,11 @@ class ShipTimeline:
         with self._lock:
             for event in events:
                 at = event.observed_at.astimezone(UTC)
-                self._add(ship_name, TimelineEntry(kind=event.kind.value, at=at, place=event.area_id or "", source="ais"))
+                evidence = _decision_evidence(update, event) if update else None
+                entry = TimelineEntry(kind=event.kind.value, at=at, place=event.area_id or "", evidence=evidence)
+                self._add(ship_name, entry)
+                if evidence:
+                    self._followups[update.identity] = (key, entry.identity, now + _EVIDENCE_WINDOW)
             self._trim(key, now)
 
     def record_pilot(self, rows: Iterable[dict], fetched_at: datetime) -> None:
@@ -297,6 +375,8 @@ class ShipTimeline:
         try:
             with self._lock:
                 pending = sorted(self._dirty)
+            if not pending:
+                return
             for key in pending:
                 if not self._ensure_loaded(key, now):
                     return
@@ -305,7 +385,7 @@ class ShipTimeline:
                 return
             with self._lock:
                 batch = [
-                    (key, self._names.get(key, key), [e.to_json() for e in self._entries.get(key, [])], self._versions.get(key, 0))
+                    (key, self._names.get(key, key), [e.storage_json() for e in self._entries.get(key, [])], self._versions.get(key, 0))
                     for key in sorted(self._dirty) if key in self._loaded
                 ]
             for key, name, items, version in batch:

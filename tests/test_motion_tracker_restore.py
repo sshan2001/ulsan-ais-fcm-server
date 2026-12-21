@@ -30,6 +30,14 @@ def observe(tracker, rows, minute, *, zone="berth", watch=WATCH, pilots=(), **kw
     )
 
 
+def test_restored_old_s_oil_label_follows_the_stored_position():
+    tracker = MotionTracker()
+    state = MotionState(MotionPhase.BERTHED, START, (35.39887, 129.39582), "S.OIL_B#2 부이")
+    tracker.restore(MMSI, state, restored_at=START)
+    assert tracker.states[MMSI].area_id == "S.OIL_B#1 부이"
+    assert tracker.states[MMSI].reference_position == state.reference_position
+
+
 def test_restore_keeps_the_last_confirmed_berth_and_ignores_its_duplicate_report():
     tracker = MotionTracker()
     confirmed_at = START + timedelta(minutes=1)
@@ -40,6 +48,8 @@ def test_restore_keeps_the_last_confirmed_berth_and_ignores_its_duplicate_report
     [first_outside] = observe(tracker, [report(2, metres_north=22, speed=0.3)], 3)
     assert first_outside.previous == state
     assert first_outside.events == ()
+    [second] = observe(tracker, [report(2.5, metres_north=29, speed=0.4)], 3.5)
+    assert second.events == ()
     [departure] = observe(tracker, [report(3, metres_north=37, speed=0.5)], 4)
     assert [event.kind for event in departure.events] == [EventKind.DEPARTURE]
     assert departure.previous.reference_position == POSITION

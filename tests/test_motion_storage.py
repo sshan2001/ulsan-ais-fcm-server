@@ -20,6 +20,16 @@ STATE_COLLECTION = "motion_states_v1"
 TRIP_COLLECTION = "berthing_trips_v1"
 
 
+def test_buoy_radius_survives_storage_and_legacy_documents_still_load():
+    from motion_storage import _decode_state, _encode_state
+    state = MotionState(MotionPhase.BERTHED, REPORTED_AT, reference_position=(35.399, 129.393),
+                        area_id="S.OIL_B#1 부이", buoy_radius_m=470)
+    data = _encode_state(StoredMotion(identity="900000101", state=state))
+    assert _decode_state(data).state == state
+    del data["buoyRadiusM"]
+    assert _decode_state(data).state.buoy_radius_m is None
+
+
 class FakeSnapshot:
     def __init__(self, key, data):
         self.id = key

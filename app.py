@@ -14,6 +14,7 @@ from flask_cors import CORS
 from berthing_learning import BerthingLearner
 from motion_integration import MotionTracker, MotionUpdate
 from motion_judgment import EventKind
+from mooring import OIL_BUOYS
 from motion_storage import FirestoreMotionStore, MotionPersistence, TransitionRecord
 from ship_timeline import FirestoreTimelineStore, ShipTimeline
 from pilot_alerts_v2 import PilotAlertTracker, validated_pilot_settings
@@ -63,7 +64,7 @@ motion_cycle_lock = threading.Lock()
 berthing_learner = BerthingLearner()
 berthing_lock = threading.Lock()
 
-SERVER_VERSION = "3.2.6-signal-return-at-anchor"
+SERVER_VERSION = "3.2.7-mooring-departures"
 SERVER_STARTED_AT = datetime.now(timezone.utc).isoformat()
 
 MANAGED_POINT_BUFFER_KM = float(os.environ.get("ULSAN_MANAGED_POINT_BUFFER_KM", "1.5"))
@@ -2076,10 +2077,8 @@ def anchorage_debug_payload(lat: float, lon: float) -> Dict[str, Any]:
 # AIS 좌표가 아래 반경 안에 들어오면 "SK_B#2 부이"처럼 세부 구역명으로 표시됩니다.
 # 반경은 AIS 위치 흔들림과 지도 표시 오차를 감안해 실제 표식보다 조금 여유 있게 잡았습니다.
 BUOY_AREAS = [
-    {"name": "SK_B#2", "display": "SK_B#2 부이", "lat": 35.438800, "lon": 129.393400, "radius_m": 350},
-    {"name": "SK_B#3", "display": "SK_B#3 부이", "lat": 35.429500, "lon": 129.393300, "radius_m": 350},
-    {"name": "S.OIL_B#1", "display": "S.OIL_B#1 부이", "lat": 35.407100, "lon": 129.395400, "radius_m": 400},
-    {"name": "S.OIL_B#2", "display": "S.OIL_B#2 부이", "lat": 35.396700, "lon": 129.393100, "radius_m": 400},
+    {"name": b.name, "display": b.label, "lat": b.center[0], "lon": b.center[1], "radius_m": b.radius_m}
+    for b in OIL_BUOYS
 ]
 
 
@@ -2136,8 +2135,9 @@ MAIN_BERTH_AREAS = [
     {"name": "울산본항 5부두", "lat": 35.518890, "lon": 129.373743, "radius_m": 480},
     {"name": "울산본항 6부두", "lat": 35.517085, "lon": 129.378600, "radius_m": 480},
     {"name": "울산본항 7부두", "lat": 35.516580, "lon": 129.382712, "radius_m": 480},
-    {"name": "울산본항 8부두", "lat": 35.515100, "lon": 129.385400, "radius_m": 480},
-    {"name": "울산본항 9부두", "lat": 35.511400, "lon": 129.385700, "radius_m": 520},
+    # Keep the existing outer-port monitoring envelope. These circles cannot establish a stop.
+    {"name": "울산본항 8부두", "lat": 35.515100, "lon": 129.385400, "radius_m": 480, "buffer_only": True},
+    {"name": "울산본항 9부두", "lat": 35.511400, "lon": 129.385700, "radius_m": 520, "buffer_only": True},
 
     {"name": "울산본항 SK1부두", "lat": 35.502700, "lon": 129.363200, "radius_m": 520},
     {"name": "울산본항 SK2부두", "lat": 35.498600, "lon": 129.365800, "radius_m": 520},
@@ -2161,30 +2161,42 @@ MAIN_BERTH_AREAS = [
 ]
 
 
+# PortWise (820), MB7-01, MB8-01, MB8-02, MB9-01. Each adjacent pair bounds one quay.
+_QUAY_POINTS = (
+    (35.51641667, 129.3858056), (35.51452778, 129.3858889),
+    (35.51227778, 129.3860000), (35.51116667, 129.3860278), (35.50980556, 129.3860833),
+)
+_QUAY_LABELS = ("7", "8-1", "8-2", "9")
+
+
+def _quay_label(lat: float, lon: float) -> str | None:
+    # South of the last endpoint is the general cargo pier (MBG-08).
+    if not (_QUAY_POINTS[-1][0] <= lat <= 35.5169 and 129.3852 <= lon <= 129.3867):
+        return None
+    distances = sorted(
+        (_polygon_edge_distance_km(lat, lon, [start, end]) * 1000, i)
+        for i, (start, end) in enumerate(zip(_QUAY_POINTS, _QUAY_POINTS[1:]))
+    )
+    (distance, first), (other, second) = distances[:2]
+    if distance > 45:
+        return None
+    join = max(first, second)
+    if other - distance <= 5 or _distance_km(lat, lon, *_QUAY_POINTS[join]) <= 0.015:
+        return ("울산본항 7·8부두 인근", "울산본항 8부두", "울산본항 8·9부두 인근")[join - 1]
+    return f"울산본항 {_QUAY_LABELS[first]}부두"
+
+
 def main_berth_zone_from_lat_lon(lat: float, lon: float) -> str | None:
-    if lat == 0 or lon == 0:
-        return None
-
-    nearest = None
-    nearest_km = 999.0
-
-    for area in MAIN_BERTH_AREAS:
-        distance_km = _distance_km(lat, lon, float(area["lat"]), float(area["lon"]))
-        radius_km = float(area["radius_m"]) / 1000.0
-        if distance_km <= radius_km and distance_km < nearest_km:
-            nearest = area
-            nearest_km = distance_km
-
-    if nearest is None:
-        return None
-
-    return str(nearest["name"])
+    berth = _nearest_point_zone(lat, lon, MAIN_BERTH_AREAS)
+    return _quay_label(lat, lon) or (str(berth["name"]) if berth else None)
 
 
 def main_berth_debug_payload(lat: float, lon: float) -> Dict[str, Any]:
     zone = main_berth_zone_from_lat_lon(lat, lon)
     distances = []
     for area in MAIN_BERTH_AREAS:
+        if area.get("buffer_only"):
+            continue
         distance_km = _distance_km(lat, lon, float(area["lat"]), float(area["lon"]))
         distances.append({
             "name": area["name"],
@@ -2292,6 +2304,10 @@ def _nearest_point_zone(lat: float, lon: float, areas: List[Dict[str, Any]]) -> 
     """
     if lat == 0 or lon == 0:
         return None
+    # The Yeompo and General pier circles reach into the channel opposite piers 8/9.
+    # Use the same section of Fairway 1 as the app. Actual quay checks remain separate.
+    if 35.506 <= lat <= 35.515 and fairway_zone_from_lat_lon(lat, lon) == "제1항로":
+        return None
 
     nearest: Dict[str, Any] | None = None
     nearest_km = 999.0
@@ -2311,14 +2327,16 @@ def _nearest_point_zone(lat: float, lon: float, areas: List[Dict[str, Any]]) -> 
             nearest["distanceKm"] = round(distance_km, 3)
             nearest["inside"] = True
 
+    # Do not let the overlapping, larger radius of an adjacent pier claim open water
+    # previously covered by the old 8/9 circles. Only the quay segments can qualify it.
+    if nearest is not None and nearest.get("buffer_only"):
+        return None
     return nearest
 
 
 def berth_zone_from_lat_lon(lat: float, lon: float) -> str | None:
-    """
-    본항/온산/신항/미포/현대/KPX 등 모든 부두 후보를 하나로 묶어
-    최종 부두명은 거리 기준으로 가장 가까운 1개만 반환합니다.
-    """
+    if quay := _quay_label(lat, lon):
+        return quay
     berth = _nearest_point_zone(lat, lon, MAIN_BERTH_AREAS + OTHER_BERTH_AREAS)
     if berth is None:
         return None
@@ -2326,9 +2344,13 @@ def berth_zone_from_lat_lon(lat: float, lon: float) -> str | None:
 
 
 def berth_debug_payload(lat: float, lon: float) -> Dict[str, Any]:
-    berth = _nearest_point_zone(lat, lon, MAIN_BERTH_AREAS + OTHER_BERTH_AREAS)
+    quay = _quay_label(lat, lon)
+    berth = ({"name": quay, "source": "PortWise", "radius_m": 45} if quay else
+             _nearest_point_zone(lat, lon, MAIN_BERTH_AREAS + OTHER_BERTH_AREAS))
     distances = []
     for area in MAIN_BERTH_AREAS + OTHER_BERTH_AREAS:
+        if area.get("buffer_only"):
+            continue
         distance_km = _distance_km(lat, lon, float(area["lat"]), float(area["lon"]))
         distances.append({
             "name": area["name"],
@@ -2340,7 +2362,7 @@ def berth_debug_payload(lat: float, lon: float) -> Dict[str, Any]:
         })
     distances.sort(key=lambda item: item["distanceKm"])
     return {
-        "zone": None if berth is None else str(berth["name"]),
+        "zone": berth["name"] if berth else None,
         "selected": berth,
         "nearest": distances[:10],
     }
@@ -2449,7 +2471,7 @@ def resolve_zone_decision(lat: float, lon: float) -> Dict[str, Any]:
 
     berth_zone = berth_zone_from_lat_lon(lat, lon)
     if berth_zone:
-        return {"selectedZone": berth_zone, "zoneType": "berth", "priority": 3}
+        return {"selectedZone": berth_zone, "zoneType": "nearby" if berth_zone.endswith(" 인근") else "berth", "priority": 3}
 
     fairway_zone = fairway_zone_from_lat_lon(lat, lon)
     if fairway_zone:
@@ -3480,7 +3502,10 @@ def _active_motion_check(updates, watch, snapshots, baseline_pending, *, ais_cou
                 "reason": "all watchers muted this ship", "mutedDeviceCount": update.muted_device_count,
             })
         if not update.events and (
-            update.promoted_from or (update.previous is not None and update.previous.phase != update.state.phase)
+            update.promoted_from or (update.previous is not None and (
+                update.previous.phase != update.state.phase
+                or update.previous.buoy_radius_m != update.state.buoy_radius_m
+            ))
         ):
             # Keep a confirmed quiet berth/anchor, but discard a provisional first baseline.
             _checkpoint_motion(update, now)
@@ -3596,9 +3621,8 @@ def perform_ais_check_once(
             resolve_zone=resolve_zone_decision, quiet_names=set(snapshots).union(pending),
             outside_managed_distance=_distance_outside_managed_area_m,
         )
-        moved = [update for update in updates if update.events]
-        if moved:
-            _record_timeline(lambda: [ship_timeline.record_motion(u.ship_name, u.events, now) for u in moved])
+        if updates:
+            _record_timeline(lambda: ship_timeline.record_updates(updates, now))
         if AIS_MOTION_MODE == "active":
             result = _active_motion_check(
                 updates, watch, snapshots, pending, ais_count=len(ais_list), source=source, force=force, now=now,

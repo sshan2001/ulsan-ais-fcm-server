@@ -129,11 +129,40 @@ def local_process(data, store):
         yield LocalProcess(client, fetch, send)
 
 
+def test_realistic_slow_buoy_departure_not_replayed_after_two_restarts(tmp_path, store):
+    from mooring import BY_LABEL
+    center = BY_LABEL["S.OIL_B#1 부이"].center
+
+    def outward(minute):
+        # One new fix per minute, 0.4 knots = 12.35 metres per minute.
+        return report(minute, 390 + (minute - 2) * 0.4 * 1852 / 60, 0.4, location=center)
+
+    with local_process(tmp_path / "moored", store) as process:
+        process.collect(report(0, 390, location=center))
+        process.collect(report(1, 390, location=center))
+        process.collect({**report(2, 390, location=center), "aisVsslLen": 370})
+        assert process.sent_types() == []
+        assert store.load_states()[0].state.buoy_radius_m == 470
+    with local_process(tmp_path / "moving", store) as process:
+        for minute in range(3, 11):
+            process.collect(outward(minute))
+        assert process.sent_types() == []
+        for minute in (11, 11, 10, 12):
+            process.collect(outward(minute))
+        assert process.sent_types() == ["departure_detected"]
+        assert len(process.history()) == 1
+    with local_process(tmp_path / "underway", store) as process:
+        for minute in (11, 12, 13, 14):
+            process.collect(outward(minute))
+        assert process.sent_types() == []
+
+
 def test_sent_departure_is_not_replayed_with_fresh_process_and_local_files(tmp_path, store):
     with local_process(tmp_path / "first", store) as first:
         first.collect(report(0))
         first.collect(report(1))
         first.collect(report(2, 22, 0.3))
+        first.collect(report(2.5, 29, 0.4))
         departure = first.collect(report(3, 37, 0.5))
         assert departure["eventCount"] == 1
         assert first.sent_types() == ["departure_detected"]
@@ -185,8 +214,8 @@ def test_remote_failures_leave_live_judgment_and_history_working(tmp_path, store
     with local_process(tmp_path / "failure", store) as process:
         process.collect(report(0))
         process.collect(report(1))
-        first_leg = [(2, 22, 0.3), (3, 37, 0.5), (4, 56, 0.5)]
-        second_leg = [(5, 0, 0), (6, 0, 0), (7, 22, 0.3), (8, 37, 0.5)]
+        first_leg = [(2, 22, 0.3), (2.5, 29, 0.4), (3, 37, 0.5), (4, 56, 0.5)]
+        second_leg = [(5, 0, 0), (6, 0, 0), (7, 22, 0.3), (7.5, 29, 0.4), (8, 37, 0.5)]
         for minute, distance, speed in first_leg + second_leg:
             assert process.collect(report(minute, distance, speed))["ok"]
         assert process.sent_types() == ["departure_detected", "berth_completed", "departure_detected"]
@@ -201,6 +230,7 @@ def test_uncertain_delivery_after_receipt_write_failure_is_not_resent(tmp_path, 
         first.collect(report(0))
         first.collect(report(1))
         first.collect(report(2, 22, 0.3))
+        first.collect(report(2.5, 29, 0.4))
         store.fail_confirming_delivery = True
         first.collect(report(3, 37, 0.5))
         assert first.sent_types() == ["departure_detected"]
@@ -226,13 +256,14 @@ def test_restart_cannot_recover_a_reference_that_was_never_written(tmp_path, sto
     with local_process(tmp_path / "restarted", store) as restarted:
         restarted.collect(report(2, 22, 0.3))
         assert server.motion_tracker.states[MMSI].phase is MotionPhase.APPROACH
+        restarted.collect(report(2.5, 29, 0.4))
         restarted.collect(report(3, 37, 0.5))
         # With no durable berth reference, these slow reports cannot establish a departure.
         assert restarted.sent_types() == []
 
 
 def test_unrecorded_departure_can_replay_if_store_failed_until_restart(tmp_path, store):
-    reports = (report(2, 22, 0.3), report(3, 37, 0.5))
+    reports = (report(2, 22, 0.3), report(2.5, 29, 0.4), report(3, 37, 0.5))
     with local_process(tmp_path / "first", store) as first:
         first.collect(report(0))
         first.collect(report(1))
@@ -256,7 +287,7 @@ def test_muted_transition_is_recorded_as_not_sent_and_does_not_replay_on_new_reg
             "token": PHONE, "shipName": SHIP, "enabled": False,
         })
         assert response.status_code == 200
-        for minute, distance, speed in ((0, 0, 0), (1, 0, 0), (2, 22, 0.3), (3, 37, 0.5)):
+        for minute, distance, speed in ((0, 0, 0), (1, 0, 0), (2, 22, 0.3), (2.5, 29, 0.4), (3, 37, 0.5)):
             first.collect(report(minute, distance, speed))
         assert first.sent_types() == []
 

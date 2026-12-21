@@ -7,6 +7,7 @@ from enum import StrEnum
 from math import atan2, cos, isfinite, radians, sin, sqrt
 
 from v2_feeds import ais_observed_at
+from mooring import BY_LABEL, OIL_BUOYS
 
 
 class Area(StrEnum):
@@ -48,6 +49,8 @@ _SIGNAL_LOST_AFTER = timedelta(hours=24)
 _ANCHORAGE_DEPARTURE_MAX_AGE = timedelta(minutes=10)
 _SLOW_ANCHORAGE_DEPARTURE_REPORTS = 3
 _SLOW_ANCHORAGE_DEPARTURE_PROGRESS_M = 40.0
+_FACILITY_WINDOW = timedelta(minutes=10)
+_SLOW_FACILITY_PROGRESS_M = 15.0
 _OUTER_DEPARTURE_MIN_DISTANCE_M = 300.0
 _OUTER_DEPARTURE_PROGRESS_M = 50.0
 _OUTER_DEPARTURE_CROSSING_WINDOW = timedelta(minutes=15)
@@ -68,6 +71,7 @@ class Observation:
     area_id: str | None = None
     length_m: float | None = None
     outside_managed_distance_m: float | None = None  # Zero inside the monitored area.
+    course_degrees: float | None = None
 
     @property
     def position(self) -> Position:
@@ -79,6 +83,8 @@ class MotionEvent:
     kind: EventKind
     observed_at: datetime
     area_id: str | None = None
+    reason: str | None = None
+    outward_start: tuple[datetime, float, int] | None = None
 
 
 @dataclass(frozen=True)
@@ -92,12 +98,23 @@ class _AnchorageDepartureEvidence:
 
 
 @dataclass(frozen=True)
+class _FacilityProgress:
+    first_at: datetime
+    first_distance: float
+    last_distance: float
+    reports: int
+    fast_start: float | None
+
+
+@dataclass(frozen=True)
 class _Candidate:
     phase: MotionPhase
     position: Position
     area_id: str | None = None
     quiet: bool = False
     anchorage_departure: _AnchorageDepartureEvidence | None = None
+    facility: _FacilityProgress | None = None
+    buoy_length_m: float | None = None
 
 
 @dataclass(frozen=True)
@@ -122,6 +139,7 @@ class MotionState:
     outer_departure_since: datetime | None = None
     # A berth or anchorage stop the ship held when its signal was lost; its spot stays in reference_position.
     held_before_loss: MotionPhase | None = None
+    buoy_radius_m: float | None = None
 
 
 def parse_ais_report_time(updt_tm: object) -> datetime | None:
@@ -174,6 +192,24 @@ def _stop_phase(report: Observation) -> MotionPhase | None:
     return None
 
 
+def restored_buoy_label(state: MotionState) -> str | None:
+    # Old checkpoints transposed the two names. Never relabel an unrelated stop.
+    if state.reference_position and state.area_id in BY_LABEL and state.area_id.startswith("S.OIL"):
+        for buoy in OIL_BUOYS:
+            if buoy.name.startswith("S.OIL") and _distance_m(state.reference_position, buoy.center) <= buoy.radius_m:
+                return buoy.label
+    return state.area_id
+
+
+def _buoy_range(area_id: str | None, reference: Position, length_m: float | None) -> float | None:
+    buoy = BY_LABEL.get(area_id)
+    if buoy is None:
+        return None
+    # Bow mooring with antenna near the stern. Keep a margin beyond the initial observation.
+    length = length_m if length_m and 0 < length_m <= 450 else 0
+    return max(buoy.radius_m, length + 100, _distance_m(buoy.center, reference) + 30)
+
+
 def _advance_unheld(
     state: MotionState, report: Observation, *, quiet_stop: bool = False,
 ) -> tuple[MotionState, tuple[MotionEvent, ...]]:
@@ -201,17 +237,22 @@ def _advance_unheld(
             and candidate.area_id == report.area_id
             and _distance_m(candidate.position, report.position) <= stop_radius + _DISTANCE_EPSILON_M
         ):
+            center = _centre(candidate.position, report.position)
             next_state = MotionState(
                 phase=stop,
                 last_observed_at=state.last_observed_at,
-                reference_position=_centre(candidate.position, report.position),
+                reference_position=center,
                 area_id=report.area_id,
                 anchorage_radius_m=_anchorage_radius(report.length_m),
+                buoy_radius_m=_buoy_range(report.area_id, center, report.length_m or candidate.buoy_length_m),
             )
             kind = EventKind.BERTHED if stop is MotionPhase.BERTHED else EventKind.ANCHORED
             events = () if candidate.quiet else (MotionEvent(kind, state.last_observed_at, report.area_id),)
             return next_state, events
-        return replace(state, _candidate=_Candidate(stop, report.position, report.area_id, quiet_stop)), ()
+        length = report.length_m if report.area_id in BY_LABEL else None
+        return replace(state, _candidate=_Candidate(
+            stop, report.position, report.area_id, quiet_stop, buoy_length_m=length,
+        )), ()
 
     if report.area is Area.FAIRWAY and state.phase is not MotionPhase.FAIRWAY:
         if (
@@ -266,13 +307,16 @@ def _check_anchorage_departure(
 
 
 def _confirm_held_departure(
-    state: MotionState, report: Observation, reference: Position,
+    state: MotionState, report: Observation, reference: Position, reason: str | None = None,
 ) -> tuple[MotionState, tuple[MotionEvent, ...]]:
     berth = state.phase is MotionPhase.BERTHED
+    progress = state._candidate.facility if state._candidate else None
     event = MotionEvent(
         EventKind.DEPARTURE if berth else EventKind.ANCHORAGE_DEPARTURE,
         state.last_observed_at,
         state.area_id,
+        reason,
+        (progress.first_at, progress.first_distance, progress.reports + 1) if progress else None,
     )
     departed = MotionState(
         MotionPhase.DEPARTING if berth else MotionPhase.APPROACH,
@@ -286,10 +330,45 @@ def _confirm_held_departure(
     return next_state, (event,)
 
 
+def _facility_progress(
+    state: MotionState, report: Observation, reference: Position, distance: float,
+) -> tuple[MotionState, tuple[MotionEvent, ...]]:
+    speed = report.speed_knots
+    if speed is None or not isfinite(speed) or speed <= 0:
+        return replace(state, _candidate=None), ()
+    at = state.last_observed_at
+    fast = distance if speed > _STOPPED_MAX_KNOTS else None
+    evidence = _FacilityProgress(at, distance, distance, 1, fast)
+    facility = "buoy" if state.area_id in BY_LABEL else "berth"
+    prev = state._candidate.facility if state._candidate else None
+    if prev and at - prev.first_at <= _FACILITY_WINDOW and distance > prev.last_distance + _DISTANCE_EPSILON_M:
+        if fast is not None and prev.fast_start is not None:
+            fast = prev.fast_start
+            if distance - fast >= _OUTWARD_CONFIRMATION_M - _DISTANCE_EPSILON_M:
+                return _confirm_held_departure(state, report, reference, f"{facility}_fast_outward")
+        if prev.reports >= 2 and distance - prev.first_distance >= _SLOW_FACILITY_PROGRESS_M - _DISTANCE_EPSILON_M:
+            return _confirm_held_departure(state, report, reference, f"{facility}_slow_outward")
+        evidence = replace(prev, last_distance=distance, reports=prev.reports + 1, fast_start=fast)
+    candidate = _Candidate(MotionPhase.DEPARTING, report.position, facility=evidence)
+    return replace(state, _candidate=candidate), ()
+
+
 def _advance_held(
     state: MotionState, report: Observation, reference: Position,
 ) -> tuple[MotionState, tuple[MotionEvent, ...]]:
     berth = state.phase is MotionPhase.BERTHED
+    buoy = BY_LABEL.get(state.area_id) if berth else None
+    if buoy:
+        # Use the held buoy even after the vessel leaves its chart area.
+        # A missing length on a later fix must never shrink the swing area.
+        radius = max(state.buoy_radius_m or 0, _buoy_range(state.area_id, reference, report.length_m))
+        if radius != state.buoy_radius_m:
+            # A candidate inside the enlarged circle cannot count as outward progress.
+            state = replace(state, buoy_radius_m=radius, _candidate=None)
+        radial = _distance_m(buoy.center, report.position)
+        if radial <= radius:
+            return replace(state, _candidate=None), ()
+        return _facility_progress(state, report, reference, radial)
     distance = _distance_m(reference, report.position)
     outside = (
         distance >= _BERTH_RADIUS_M - _DISTANCE_EPSILON_M
@@ -303,6 +382,10 @@ def _advance_held(
         checked, confirmed = _check_anchorage_departure(state, report, distance)
         return _confirm_held_departure(checked, report, reference) if confirmed else (checked, ())
 
+    if "T/S" not in (state.area_id or ""):
+        return _facility_progress(state, report, reference, distance)
+
+    # Preserve the original two-fix rule for T/S, including lateral departures.
     candidate = state._candidate
     if candidate is not None:
         previous_distance = _distance_m(reference, candidate.position)
@@ -411,11 +494,11 @@ def advance_motion(
         and _stop_phase(report) is state.held_before_loss and report.area_id == state.area_id
     ):
         radius = _BERTH_RADIUS_M if state.held_before_loss is MotionPhase.BERTHED else state.anchorage_radius_m
-        if _distance_m(state.reference_position, report.position) <= radius + _DISTANCE_EPSILON_M:
+        if state.area_id in BY_LABEL or _distance_m(state.reference_position, report.position) <= radius + _DISTANCE_EPSILON_M:
             # Still stopped at the same spot: the signal came back, the ship did not arrive again.
             resumed = MotionState(
                 state.held_before_loss, observed_at, reference_position=state.reference_position,
-                area_id=state.area_id, anchorage_radius_m=state.anchorage_radius_m,
+                area_id=state.area_id, anchorage_radius_m=state.anchorage_radius_m, buoy_radius_m=state.buoy_radius_m,
             )
             return resumed, ()
 
@@ -456,7 +539,7 @@ def note_missing(
             # A ship can sit at anchor with its AIS silent for days. Remember where it was.
             lost = replace(
                 lost, reference_position=state.reference_position, area_id=state.area_id,
-                anchorage_radius_m=state.anchorage_radius_m, held_before_loss=state.phase,
+                anchorage_radius_m=state.anchorage_radius_m, held_before_loss=state.phase, buoy_radius_m=state.buoy_radius_m,
             )
         return lost
     return replace(state, missing_since=since, _candidate=None)

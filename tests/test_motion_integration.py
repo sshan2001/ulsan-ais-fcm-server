@@ -1,6 +1,6 @@
 from datetime import UTC, datetime, timedelta, timezone
 import importlib
-from math import degrees
+from math import cos, degrees, radians, sin
 import os
 from pathlib import Path
 import tempfile
@@ -47,6 +47,81 @@ def sample_ais(minute, metres_north=0, *, speed=0):
     else:
         row["updtTm"] = (FIRST_REPORT + timedelta(minutes=minute)).strftime("%Y-%m-%d %H:%M:%S")
     return row
+
+
+def test_oil_buoy_numbers_match_the_pilot_board_and_moored_positions():
+    for lat, lon, number in [
+        (35.396700, 129.393100, 1),
+        (35.398870, 129.395820, 1),
+        (35.393592, 129.394135, 1),
+        (35.407100, 129.395400, 2),
+        (35.404003, 129.396735, 2),
+        (35.403872, 129.394745, 2),
+    ]:
+        zone = server.resolve_zone_decision(lat, lon)
+        assert zone["zoneType"] == "buoy"
+        assert zone["selectedZone"] == f"S.OIL_B#{number} 부이"
+
+
+def test_buoy_retains_valid_ship_length_when_some_ais_reports_lack_it():
+    from mooring import BY_LABEL
+    lat, lon = BY_LABEL["S.OIL_B#1 부이"].center
+    for lengths, pilots in [
+        ([370, 0, 0, 0, 0], []),
+        ([0, 0, 370, 0, 0], []),
+        ([0] * 5, [{"shipName": SHIP_NAME, "loa": "370"}]),
+    ]:
+        tracker = server.MotionTracker()
+        departures = []
+        for minute, distance in enumerate([390, 390, 425, 435, 444, 475, 485, 495, 510]):
+            row = {**sample_ais(minute, speed=0 if minute < 2 else 0.2),
+                   "lat": lat + degrees(distance / 6_371_000), "lot": lon,
+                   "aisVsslLen": lengths[minute] if minute < len(lengths) else 0}
+            updates = tracker.observe([row], pilots, {"fake": {"ships": [SHIP_NAME]}}, SERVER_TIME,
+                                      resolve_zone=server.resolve_zone_decision)
+            if minute == 2:
+                assert updates[0].state.buoy_radius_m == 470
+            departures.extend(minute for update in updates for e in update.events if e.kind.value == "departure")
+        assert departures == [7]
+
+
+def test_portwise_quays_and_fairway_are_separate():
+    for lat, lon, expected in [
+        (35.515472225, 129.38605, "7부두"),
+        (35.51340278, 129.3862, "8-1부두"),
+        (35.511722225, 129.38621, "8-2부두"),
+        (35.510486115, 129.38625, "9부두"),
+        (35.51227778, 129.38618, "8부두"),
+        (35.51116667, 129.38622, "8·9부두 인근"),
+        (35.51452778, 129.38605, "7·8부두 인근"),
+    ]:
+        label = f"울산본항 {expected}"
+        assert server.berth_zone_from_lat_lon(lat, lon) == label
+        assert server.main_berth_zone_from_lat_lon(lat, lon) == label
+        assert server.berth_debug_payload(lat, lon)["zone"] == label
+        decision = server.resolve_zone_decision(lat, lon)
+        assert decision["selectedZone"] == label
+        assert decision["zoneType"] == ("nearby" if "인근" in expected else "berth")
+    for lat, lon in [(35.5138, 129.3894), (35.5114, 129.3900), (35.5114, 129.3902),
+                     (35.5140, 129.3915), (35.5100, 129.39085)]:
+        assert server.resolve_zone_decision(lat, lon)["selectedZone"] == "제1항로"
+        assert server.berth_zone_from_lat_lon(lat, lon) is None
+    assert server.berth_zone_from_lat_lon(35.5114, 129.3867) is None
+    assert server.berth_zone_from_lat_lon(35.5120, 129.3868) is None
+    assert server.berth_zone_from_lat_lon(35.5095, 129.3862) == "울산본항 일반부두"
+
+
+def test_repeated_slow_fairway_points_do_not_berth_at_pier_nine():
+    tracker = server.MotionTracker()
+    events = []
+    for minute, lat in enumerate([35.5114, 35.51141, 35.51155, 35.5119, 35.5121]):
+        row = {**sample_ais(minute, speed=0.1), "lat": lat, "lot": 129.3900}
+        updates = tracker.observe([row], [], {"fake": {"ships": [SHIP_NAME]}}, SERVER_TIME,
+                                  resolve_zone=server.resolve_zone_decision)
+        events.extend(e.kind.value for update in updates for e in update.events)
+    assert "berthed" not in events
+    assert "departure" not in events
+    assert events.count("fairway_entered") == 1
 
 
 class MotionIntegrationTests(unittest.TestCase):
@@ -116,6 +191,100 @@ class MotionIntegrationTests(unittest.TestCase):
         self.assertEqual(response.status_code, 200)
         return response.json["items"]
 
+    def test_internal_evidence_survives_reberthing_without_leaking_to_app(self):
+        from ship_timeline import MemoryTimelineStore
+        store = MemoryTimelineStore()
+        self.enterContext(patch.object(server, "ship_timeline", server.ShipTimeline(store)))
+        self.register("phone-enabled")
+        self.set_notification("phone-enabled", False)
+        for minute, metres, speed in [(0, 0, 0), (1, 0, 0), (2, 22, 0.3), (3, 32, 0.4), (4, 45, 0.5)]:
+            self.auto_report({**sample_ais(minute, metres, speed=speed), "cog": 12.5})
+        first = store.load("SAMPLESTAR")[1]
+        self.assertEqual(len(first), 1)
+        evidence = first[0]["evidence"]
+        self.assertEqual(evidence["reason"], "berth_slow_outward")
+        self.assertEqual([fix["distanceM"] for fix in evidence["before"]], [22, 32])
+        self.assertEqual(evidence["confirmed"]["course"], 12.5)
+        self.assertEqual(evidence["confirmed"]["speed"], 0.5)
+        self.assertEqual(evidence["confirmed"]["distanceM"], 45)
+        self.assertNotIn("after", evidence)
+        for minute, metres, speed in [(4, 47, 0.4), (5, 60, 0.4), (6, 1, 0), (7, 0, 0), (8, 0, 0)]:
+            self.auto_report(sample_ais(minute, metres, speed=speed))
+        self.fcm.assert_not_called()
+        server.ship_timeline = server.ShipTimeline(store)
+        visible = self.timeline_items()
+        self.assertEqual([e["kind"] for e in visible], ["departure", "berthed"])
+        self.assertNotIn("evidence", str(visible))
+        from motion_judgment import MotionEvent, EventKind
+        server.ship_timeline.record_motion(SHIP_NAME, [MotionEvent(EventKind.OUTER_DEPARTURE, SERVER_TIME)], SERVER_TIME)
+        server.ship_timeline.flush(SERVER_TIME)
+        saved = store.load("SAMPLESTAR")[1]
+        self.assertEqual(saved[0]["evidence"]["after"]["distanceM"], 60)
+        self.assertEqual(saved[1]["evidence"]["reason"], "berth_stopped")
+        self.assertIn("after", saved[1]["evidence"])
+        self.assertNotIn("phone-enabled", str(saved))
+        self.assertNotIn("evidence", saved[-1])
+
+    def test_slow_departure_keeps_first_candidate_outside_two_recent_fixes(self):
+        from ship_timeline import MemoryTimelineStore
+        store = MemoryTimelineStore()
+        self.enterContext(patch.object(server, "ship_timeline", server.ShipTimeline(store)))
+        self.register("phone-enabled")
+        for minute, metres in enumerate([0, 0, 22, 25, 28, 32, 37, 45]):
+            self.auto_report(sample_ais(minute, metres, speed=0 if minute < 2 else 0.2))
+        self.fcm.assert_called_once()
+        evidence = store.load("SAMPLESTAR")[1][0]["evidence"]
+        self.assertEqual([fix["distanceM"] for fix in evidence["before"]], [28, 32])
+        self.assertEqual(evidence["confirmed"]["distanceM"], 37)
+        self.assertEqual(evidence["outwardStart"]["distanceM"], 22)
+        self.assertEqual(evidence["outwardStart"]["at"], (FIRST_REPORT + timedelta(minutes=2)).astimezone(UTC).isoformat())
+        self.assertEqual(evidence["outwardStart"]["reports"], 5)
+
+    def test_ordinary_berth_jitter_then_one_confirmed_slow_departure(self):
+        self.enterContext(patch.object(server, "ship_timeline", server.ShipTimeline()))
+        self.register("phone-enabled")
+        for i, metres in enumerate([0, 0, 22, 28, 29, 6, 0, 0, 22, 28, 29]):
+            self.auto_report(sample_ais(i, metres))
+        self.fcm.assert_not_called()
+        self.assertEqual(self.timeline_items(), [])
+        for minute, metres in [(11, 23), (12, 34), (12, 55), (13, 21), (14, 32)]:
+            self.auto_report(sample_ais(minute, metres, speed=0.4))
+        self.fcm.assert_not_called()
+        for minute, metres in [(15, 43), (16, 55), (17, 68), (18, 80)]:
+            self.auto_report(sample_ais(minute, metres, speed=0.4))
+        self.fcm.assert_called_once()
+        self.assertEqual(self.fcm.call_args.args[3]["eventType"], "departure_detected")
+        self.assertEqual(self.history("phone-enabled")["historyCount"], 1)
+        self.assertEqual([e["kind"] for e in self.timeline_items()], ["departure"])
+
+    def test_buoy_rotation_and_one_slow_departure(self):
+        self.enterContext(patch.object(server, "ship_timeline", server.ShipTimeline()))
+        self.register("phone-enabled")
+        lat, lon = 35.3967, 129.3931
+
+        def report(minute, radius, angle, speed):
+            row = sample_ais(minute, speed=speed)
+            row.update(lat=lat + degrees(radius * cos(radians(angle)) / 6371000),
+                       lot=lon + degrees(radius * sin(radians(angle)) / 6371000 / cos(radians(lat))),
+                       loa=333)
+            self.auto_report(row)
+
+        report(0, 310, 0, 0)
+        report(1, 310, 0, 0)
+        for minute, angle in enumerate([4, 6, 2, 1, 12, 18, 3, 0], 2):
+            report(minute, 310, angle, 0.2)
+        for minute, distance in enumerate([385, 405, 420, 430, 410, 390], 10):
+            report(minute, distance, 0, 0.3)
+        self.fcm.assert_not_called()
+        self.assertEqual(self.timeline_items(), [])
+        for minute, distance in enumerate([440, 451, 465, 490, 525], 16):
+            report(minute, distance, 0, 0.4)
+        self.fcm.assert_called_once()
+        self.assertEqual(self.fcm.call_args.args[3]["eventType"], "departure_detected")
+        self.assertEqual(self.history("phone-enabled")["historyCount"], 1)
+        self.assertEqual([(e["kind"], e["place"]) for e in self.timeline_items()],
+                         [("departure", "S.OIL_B#1 부이")])
+
     def test_active_auto_cycle_records_one_departure_after_a_new_report_for_unmuted_device(self):
         self.register("phone-enabled")
         self.register("phone-muted")
@@ -125,13 +294,14 @@ class MotionIntegrationTests(unittest.TestCase):
         self.auto_report(sample_ais(2, 22, speed=0.3))
         self.auto_report(sample_ais(2, 37, speed=0.5))
         self.auto_report(sample_ais(None, 37, speed=0.5))
+        self.auto_report(sample_ais(2.5, 29, speed=0.4))
         self.fcm.assert_not_called()
 
         transition = self.auto_report(sample_ais(3, 37, speed=0.5))
         self.auto_report(sample_ais(4, 55, speed=0.5))
         self.auto_report(sample_ais(5, 80, speed=0.5))
-        self.assertEqual(self.fetch.call_count, 8)
-        self.assertEqual(self.pilot_fetch.call_count, 8)
+        self.assertEqual(self.fetch.call_count, 9)
+        self.assertEqual(self.pilot_fetch.call_count, 9)
         self.fcm.assert_called_once()
         targets, _, _, payload = self.fcm.call_args.args
         self.assertEqual(list(targets), ["phone-enabled"])
@@ -284,7 +454,7 @@ class MotionIntegrationTests(unittest.TestCase):
             server, ship_timeline=server.ShipTimeline(), BUOY_AREAS=[], MAIN_BERTH_AREAS=[berth],
             OTHER_BERTH_AREAS=[], ANCHORAGE_AREAS=[], FAIRWAY_AREAS=[], MANAGED_POINT_BUFFER_KM=1.5,
         ):
-            for minute, metres, speed in ((0, 0, 0), (1, 0, 0), (2, 22, 0.3), (3, 37, 0.5)):
+            for minute, metres, speed in ((0, 0, 0), (1, 0, 0), (2, 22, 0.3), (2.5, 29, 0.4), (3, 37, 0.5)):
                 self.auto_report(sample_ais(minute, metres, speed=speed))
             self.assertEqual([item["kind"] for item in ship_timeline_items()], ["departure"])
             self.auto_report(sample_ais(10, 1590, speed=12))
@@ -353,7 +523,7 @@ class MotionIntegrationTests(unittest.TestCase):
     def test_health_identifies_the_server_version(self):
         response = self.client.get("/health")
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json["version"], "3.2.6-signal-return-at-anchor")
+        self.assertEqual(response.json["version"], "3.2.7-mooring-departures")
 
     def test_turning_off_one_ship_leaves_the_other_ship_enabled_on_the_same_phone(self):
         other_ship = "SAMPLE WAVE"
@@ -363,7 +533,7 @@ class MotionIntegrationTests(unittest.TestCase):
         self.assertEqual(registered.status_code, 200)
         self.set_notification("phone-one", False)
 
-        for minute, metres, speed in ((0, 0, 0), (1, 0, 0), (2, 22, 0.3), (3, 37, 0.5)):
+        for minute, metres, speed in ((0, 0, 0), (1, 0, 0), (2, 22, 0.3), (2.5, 29, 0.4), (3, 37, 0.5)):
             row = sample_ais(minute, metres, speed=speed)
             self.fetch.return_value = [row, {**row, "aisVsslNm": other_ship, "aisMmsi": "900000104"}]
             server.run_v2_auto_cycle()
@@ -378,6 +548,7 @@ class MotionIntegrationTests(unittest.TestCase):
         self.auto_report(sample_ais(0))
         self.auto_report(sample_ais(1))
         self.auto_report(sample_ais(2, 22, speed=0.3))
+        self.auto_report(sample_ais(2.5, 29, speed=0.4))
         self.auto_report(sample_ais(3, 37, speed=0.5))
         self.set_notification("phone-muted", True)
         self.auto_report(sample_ais(4, 51, speed=0.5))
@@ -387,6 +558,7 @@ class MotionIntegrationTests(unittest.TestCase):
         self.auto_report(sample_ais(5))
         self.auto_report(sample_ais(6))
         self.auto_report(sample_ais(7, 22, speed=0.3))
+        self.auto_report(sample_ais(7.5, 29, speed=0.4))
         self.auto_report(sample_ais(8, 37, speed=0.5))
         self.assertEqual(
             [call.args[3]["eventType"].split(":")[0] for call in self.fcm.call_args_list],
@@ -402,9 +574,10 @@ class MotionIntegrationTests(unittest.TestCase):
             self.auto_report(sample_ais(1))
             self.assertEqual(server.motion_tracker.states[MMSI].phase, MotionPhase.BERTHED)
             self.auto_report(sample_ais(2, 22, speed=0.3))
+            self.auto_report(sample_ais(2.5, 29, speed=0.4))
             self.auto_report(sample_ais(3, 37, speed=0.5))
             self.assertEqual(server.motion_tracker.states[MMSI].phase, MotionPhase.DEPARTING)
-        self.assertEqual(self.fetch.call_count, 4)
+        self.assertEqual(self.fetch.call_count, 5)
         self.fcm.assert_not_called()
         self.assertEqual(self.history()["recentHistory"], [])
 
@@ -413,6 +586,7 @@ class MotionIntegrationTests(unittest.TestCase):
         self.auto_report(sample_ais(0))
         self.auto_report(sample_ais(1))
         self.auto_report(sample_ais(2, 22, speed=0.3))
+        self.auto_report(sample_ais(2.5, 29, speed=0.4))
 
         self.fetch.return_value = [sample_ais(3, 37, speed=0.5)]
         first = self.client.post("/check-ais-once", headers=HEADERS, json={"force": True})
@@ -429,6 +603,7 @@ class MotionIntegrationTests(unittest.TestCase):
         self.auto_report(sample_ais(0))
         self.auto_report(sample_ais(1))
         self.auto_report(sample_ais(2, 22, speed=0.3))
+        self.auto_report(sample_ais(2.5, 29, speed=0.4))
 
         def fake_send(tokens, *_):
             self.assertEqual(len(tokens), 1)

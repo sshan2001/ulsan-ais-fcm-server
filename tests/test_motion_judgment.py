@@ -116,7 +116,7 @@ def test_passing_an_area_does_not_create_a_stop_event(area):
     assert EventKind.BERTHED not in kinds(events)
 
 
-def test_low_speed_departure_requires_two_fresh_reports_and_fires_once():
+def test_low_speed_departure_requires_three_fresh_reports_and_fires_once():
     state, _ = play(None, berth_report(0), berth_report(1))
     berth_position = state.reference_position
     assert state.phase == MotionPhase.BERTHED
@@ -134,7 +134,9 @@ def test_low_speed_departure_requires_two_fresh_reports_and_fires_once():
     assert state == unresolved
     assert events == []
 
-    confirmation = report(5, 37, speed=0.5)
+    state, events = play(state, berth_report(4.5, 29, speed=0.4))
+    assert events == []
+    confirmation = report(5, 38, speed=0.5)
     state, events = play(state, confirmation)
     assert state.phase == MotionPhase.DEPARTING
     assert kinds(events) == [EventKind.DEPARTURE]
@@ -152,13 +154,13 @@ def test_return_to_berth_cancels_departure_and_reberthing_enables_a_new_one():
 
     state, events = play(state, berth_report(4, 25, speed=0.3))
     assert events == []
-    state, events = play(state, report(5, 47, speed=0.5))
+    state, events = play(state, report(4.5, 35, speed=0.4), report(5, 47, speed=0.5))
     assert kinds(events) == [EventKind.DEPARTURE]
 
     state, events = play(state, berth_report(6, speed=0), berth_report(7, speed=0))
     assert state.phase == MotionPhase.BERTHED
     assert kinds(events) == [EventKind.BERTHED]
-    _, events = play(state, berth_report(8, 25, speed=0.3), report(9, 42, speed=0.5))
+    _, events = play(state, berth_report(8, 25, speed=0.3), report(8.5, 34, speed=0.4), report(9, 42, speed=0.5))
     assert kinds(events) == [EventKind.DEPARTURE]
 
 
@@ -173,9 +175,11 @@ def test_repeated_position_outside_berth_with_speed_does_not_confirm_departure()
     state, events = play(state, report(5, 22.01, speed=0.1), report(6, 25, speed=0.1))
     assert state.phase == MotionPhase.BERTHED
     assert not events
-    _, events = play(state, report(7, 28, speed=0.1), report(8, 31, speed=0.1))
+    state, events = play(state, report(7, 28, speed=0.1), report(8, 31, speed=0.1))
+    assert not events
+    _, events = play(state, report(9, 34, speed=0.1), report(10, 38, speed=0.1))
     assert kinds(events) == [EventKind.DEPARTURE]
-    assert events[0].observed_at == BASE_TIME + timedelta(minutes=7)
+    assert events[0].observed_at == BASE_TIME + timedelta(minutes=10)
 
 
 def test_exact_20_metre_boundary_starts_a_departure_candidate():
@@ -188,15 +192,19 @@ def test_exact_20_metre_boundary_starts_a_departure_candidate():
     )
     state, events = play(state, boundary)
     assert not events
-    _, events = play(state, report(3, 26, speed=0.3))
+    state, events = play(state, report(3, 26, speed=0.3))
+    assert not events
+    _, events = play(state, report(4, 36, speed=0.3))
     assert kinds(events) == [EventKind.DEPARTURE]
 
 
-def test_next_report_may_confirm_movement_along_the_outside_of_the_berth_range():
+def test_curved_departure_needs_sustained_progress_after_the_sideways_report():
     state, _ = play(None, berth_report(0), berth_report(1))
     state, events = play(state, report(2, 30, speed=0.3))
     assert not events
-    _, events = play(state, report(3, 27, east=15, speed=0.4))
+    state, events = play(state, report(3, 27, east=15, speed=0.4))
+    assert not events
+    _, events = play(state, report(4, 40, east=25, speed=0.4))
     assert kinds(events) == [EventKind.DEPARTURE]
 
 
@@ -205,6 +213,7 @@ def test_departure_and_fairway_entry_are_confirmed_on_separate_reports():
     state, events = play(
         state,
         berth_report(2, 22, speed=0.3),
+        berth_report(2.5, 32, speed=0.4),
         report(3, 45, speed=0.5, area=Area.FAIRWAY, area_id="F1"),
     )
     assert kinds(events) == [EventKind.DEPARTURE]
@@ -229,6 +238,32 @@ def test_slow_outbound_reports_in_same_berth_area_do_not_reestablish_a_berth():
         berth_report(7, 67, speed=0.5),
     )
     assert state.phase == MotionPhase.DEPARTING
+    assert kinds(events) == [EventKind.DEPARTURE]
+
+
+def test_berth_rejects_stale_outward_motion_and_sideways_wandering():
+    state, _ = play(None, berth_report(0), berth_report(1))
+    state, events = play(state, berth_report(2, 22, speed=1), berth_report(13, 33, speed=1),
+                         berth_report(14, 1), berth_report(15, 30, speed=0.3),
+                         report(16, 27, east=15, speed=0.4, area=Area.BERTH, area_id="P#1"),
+                         berth_report(17, 31, speed=0.4), berth_report(18, 28, speed=0.4))
+    assert not events
+    assert state.phase == MotionPhase.BERTHED
+    state, events = play(state, berth_report(19, 43, speed=1.1), berth_report(20, 58, speed=1.5))
+    assert kinds(events) == [EventKind.DEPARTURE]
+    assert events[0].observed_at == BASE_TIME + timedelta(minutes=20)
+
+
+def test_buoy_stop_does_not_depart_on_zero_speed_or_old_reports():
+    def buoy(minute, distance, speed=0):
+        return Observation(BASE_TIME + timedelta(minutes=minute), 35.4388 + distance / METRES_PER_DEGREE,
+                           129.3934, speed, Area.BUOY if distance <= 350 else Area.OPEN_WATER,
+                           "SK_B#2 부이" if distance <= 350 else None)
+    state, _ = play(None, buoy(0, 290), buoy(1, 290))
+    state, events = play(state, buoy(2, 360), buoy(3, 380), buoy(4, 385),
+                         buoy(5, 360, 2), buoy(16, 410, 2))
+    assert not events
+    state, events = play(state, buoy(17, 449, 2), buoy(18, 490, 2))
     assert kinds(events) == [EventKind.DEPARTURE]
 
 

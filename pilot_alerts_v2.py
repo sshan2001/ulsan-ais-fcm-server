@@ -104,6 +104,7 @@ _DASHES = str.maketrans({"－": "-", "–": "-", "—": "-"})
 _BUOYS = {"SKB": "SK 부이", "SK-B": "SK 부이", "SOIL-BY": "S-Oil 부이"}
 _PILOT_POINTS = {"P/S", "PS", "P.S", "P.S."}
 _NUMBERED_AIS_BERTHS = (
+    (re.compile(r"P#8([12])"), "울산본항 8-{}부두"),
     (re.compile(r"P#([1-9])"), "울산본항 {}부두"),
     (re.compile(r"SK#?([1-8])"), "울산본항 SK{}부두"),
     (re.compile(r"OTK#?([12])"), "온산항 OTK{}부두"),
@@ -144,6 +145,10 @@ def _destination(raw):
         return "외항", f"{code.replace('-', '')} 묘박지", False
     if code in _BUOYS:
         return "외항", _BUOYS[code], False
+    if buoy := re.fullmatch(r"SOIL-BY#?([12])", code):
+        return "외항", f"S-Oil {buoy[1]}번 부이", False
+    if code in {"P#81", "P#82"}:
+        return "본항", f"울산본항 8-{code[-1]}부두", True
     if code in {"SP#9", "SP#9(UTK)"}:
         return "신항", "UTK 신항부두", True
     utk = re.fullmatch(r"UTK#?([12])", code)
@@ -198,6 +203,8 @@ def berthing_destination(raw: str) -> BerthDestination | None:
 
 
 def matches_ais_berth(destination: BerthDestination, actual_name: str) -> bool:
+    if destination.ais_name == "울산본항 8부두" and actual_name in ("울산본항 8-1부두", "울산본항 8-2부두"):
+        return True
     return (
         destination.ais_name is not None and isinstance(actual_name, str)
         and _pilot_place_code(destination.ais_name) == _pilot_place_code(actual_name)

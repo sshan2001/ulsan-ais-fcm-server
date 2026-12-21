@@ -7,6 +7,7 @@ from math import isfinite
 import re
 from typing import Callable, Iterable, Mapping
 
+from mooring import BY_LABEL
 from motion_judgment import (
     Area,
     MotionEvent,
@@ -16,6 +17,7 @@ from motion_judgment import (
     advance_motion,
     note_missing,
     parse_ais_report_time,
+    restored_buoy_label,
 )
 
 
@@ -60,6 +62,7 @@ class MotionUpdate:
     baseline: bool
     promoted_from: str | None = None
     pilot_rows: tuple[dict, ...] | None = None
+    prior_fixes: tuple[Observation, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -92,6 +95,7 @@ class _Remembered:
     call_signs: set[str]
     selected_at: datetime
     promoted_from: str | None = None
+    recent: tuple[Observation, ...] = ()
 
 
 @dataclass
@@ -137,6 +141,17 @@ def _number(row: Mapping, fields: tuple[str, ...]) -> float | None:
         if isfinite(value):
             return value
     return None
+
+
+def _buoy_length(raw: Mapping, pilots: Iterable[dict]) -> float | None:
+    # UPA uses zero for an unknown length. Only use an unambiguous matched pilot length.
+    for name in ("aisVsslLen", *_LENGTH_FIELDS):
+        length = _number(raw, (name,))
+        if length is not None and 0 < length <= 450:
+            return length
+    lengths = {_number(row, ("loa",)) for row in pilots}
+    valid = {length for length in lengths if length is not None and 0 < length <= 450}
+    return valid.pop() if len(valid) == 1 else None
 
 
 def _names_and_signs(vessels: Mapping[str, _Vessel]) -> tuple[dict, dict]:
@@ -245,7 +260,7 @@ class MotionTracker:
         if current and state.last_observed_at <= current.state.last_observed_at:
             return
         self._remembered[identity] = _Remembered(
-            replace(state, _candidate=None, _outer_departure=None),
+            replace(state, area_id=restored_buoy_label(state), _candidate=None, _outer_departure=None),
             {name.strip().upper() for name in names if name.strip()},
             {_key(sign) for sign in call_signs} - {""},
             restored_at,
@@ -364,10 +379,15 @@ class MotionTracker:
                 previous.phase in (MotionPhase.BERTHED, MotionPhase.ANCHORED) or previous.outer_departure_pending
             ):
                 outside_distance = 0.0 if area is not Area.OPEN_WATER else outside_managed_distance(lat, lon)
+            course = _number(raw, ("cog", "course", "courseOverGround"))
+            length = _number(raw, _LENGTH_FIELDS)
+            if area is Area.BUOY or (previous and previous.phase is MotionPhase.BERTHED and previous.area_id in BY_LABEL):
+                length = _buoy_length(raw, target.pilot_rows)
             report = Observation(
                 observed_at=observed_at, lat=lat, lon=lon, speed_knots=_number(raw, _SPEED_FIELDS),
-                area=area, area_id=zone.get("selectedZone"), length_m=_number(raw, _LENGTH_FIELDS),
+                area=area, area_id=zone.get("selectedZone"), length_m=length,
                 outside_managed_distance_m=outside_distance,
+                course_degrees=course if course is not None and 0 <= course < 360 else None,
             )
             names = vessel.names | target.watch_names
             baseline = previous is None and bool(
@@ -380,7 +400,10 @@ class MotionTracker:
             )
             if state is None or state is previous:
                 continue
-            self._remembered[identity] = _Remembered(state, vessel.names, vessel.call_signs, checked_at)
+            prior = memory.recent if memory else ()
+            self._remembered[identity] = _Remembered(
+                state, vessel.names, vessel.call_signs, checked_at, recent=(*prior[-1:], report),
+            )
             updates.append(MotionUpdate(
                 identity=identity, names=tuple(sorted(vessel.names)), call_signs=tuple(sorted(vessel.call_signs)),
                 ship_name=ship_name,
@@ -389,6 +412,7 @@ class MotionTracker:
                 muted_device_count=target.muted_count, previous=previous, state=state,
                 events=events, baseline=baseline, promoted_from=memory.promoted_from if memory else None,
                 pilot_rows=tuple(target.pilot_rows),
+                prior_fixes=prior,
             ))
         self._remembered = {
             identity: memory for identity, memory in self._remembered.items()

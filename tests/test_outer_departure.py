@@ -58,6 +58,7 @@ def departed(*, distance=0.0):
     state, events = play(
         state,
         report(2, distance, north=25, speed=0.3),
+        report(2.5, distance, north=34, speed=0.4),
         report(3, distance, north=45, speed=0.5),
     )
     assert [event.kind for event in events] == [EventKind.DEPARTURE]

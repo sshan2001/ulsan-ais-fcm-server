@@ -8,6 +8,14 @@ from pilot_alerts_v2 import (
 )
 
 
+def test_s_oil_centers_follow_ulsan_aids_to_navigation_b56_and_b55():
+    from mooring import BY_LABEL
+    for number, lat_sec, lon_sec in ((1, 23 * 60 + 48, 23 * 60 + 35.1), (2, 24 * 60 + 25.3, 23 * 60 + 43.5)):
+        assert BY_LABEL[f"S.OIL_B#{number} 부이"].center == pytest.approx(
+            (35 + lat_sec / 3600, 129 + lon_sec / 3600), abs=1e-8
+        )
+
+
 def test_main_port_uses_the_numbered_pier_and_rejects_a_different_pier():
     expected = berthing_destination(" P#1 ")
     assert expected.region == "본항"
@@ -19,6 +27,16 @@ def test_main_port_uses_the_numbered_pier_and_rejects_a_different_pier():
     unmapped = berthing_destination("P#41")
     assert unmapped.region == "본항"
     assert not matches_ais_berth(unmapped, "울산본항 4부두")
+
+
+@pytest.mark.parametrize("berth", [1, 2])
+def test_pier_eight_learning_does_not_mix_adjacent_quays(berth):
+    expected = berthing_destination(f"P#8{berth}")
+    assert matches_ais_berth(expected, f"울산본항 8-{berth}부두")
+    assert not matches_ais_berth(expected, f"울산본항 8-{3-berth}부두")
+    assert not matches_ais_berth(expected, "울산본항 9부두")
+    assert not matches_ais_berth(expected, "울산본항 8부두")
+    assert matches_ais_berth(berthing_destination("P#8"), f"울산본항 8-{berth}부두")
 
 
 def test_sk_number_aliases_use_the_actual_main_port_pier():

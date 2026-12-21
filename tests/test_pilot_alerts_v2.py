@@ -17,6 +17,14 @@ def forecast(status="처리중", time="09:15", day="오늘", destination="SOILA2
     }
 
 
+def test_pilot_labels_distinguish_oil_buoys_and_pier_eight():
+    for n in (1, 2):
+        message = pilot_message(forecast(destination=f"SOIL-BY NO.{n}"))
+        assert "[외항]" in message and f"S-Oil {n}번 부이" in message
+        assert "접안 예상" not in message
+        assert f"울산본항 8-{n}부두" in pilot_message(forecast(destination=f"P#8{n}"))
+
+
 def watch_settings(*, enabled=True, notify_new=True, disabled=(), ship="SAMPLE STAR", mute=False):
     return {
         "ships": [ship],

@@ -82,6 +82,7 @@ def _encode_state(record: StoredMotion) -> dict:
         "referencePosition": None if state.reference_position is None else list(state.reference_position),
         "areaId": state.area_id,
         "anchorageRadiusM": state.anchorage_radius_m,
+        "buoyRadiusM": state.buoy_radius_m,
         "missingSince": _optional_utc(state.missing_since),
         "signalLostAt": _optional_utc(state.signal_lost_at),
         "outerDeparturePending": state.outer_departure_pending,
@@ -114,6 +115,9 @@ def _decode_state(data: dict) -> StoredMotion:
     if position is None:
         held_before_loss = None
     radius = float(data.get("anchorageRadiusM", 250.0))
+    buoy_radius = data.get("buoyRadiusM")
+    if not isinstance(buoy_radius, (float, int)) or not 350 <= buoy_radius <= 550:
+        buoy_radius = None
     if not isfinite(radius) or radius <= 0:
         raise ValueError("invalid anchorage radius")
     transitions = tuple(TransitionRecord(
@@ -124,6 +128,7 @@ def _decode_state(data: dict) -> StoredMotion:
         state=MotionState(
             phase=phase, last_observed_at=_utc(data["lastObservedAt"]), reference_position=position,
             area_id=data.get("areaId"), anchorage_radius_m=radius,
+            buoy_radius_m=buoy_radius,
             missing_since=_optional_utc(data.get("missingSince")), signal_lost_at=_optional_utc(data.get("signalLostAt")),
             outer_departure_pending=data.get("outerDeparturePending") is True,
             held_before_loss=held_before_loss,
