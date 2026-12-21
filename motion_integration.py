@@ -241,6 +241,7 @@ class MotionTracker:
     def __init__(self) -> None:
         self._remembered: dict[str, _Remembered] = {}
         self.matched_watch_names: tuple[str, ...] = ()
+        self.missing_starts: tuple[MotionCheckpoint, ...] = ()
         self.signal_losses: tuple[MotionCheckpoint, ...] = ()
 
     @property
@@ -337,6 +338,12 @@ class MotionTracker:
         outside_managed_distance: Callable[[float, float], float | None] | None = None,
     ) -> list[MotionUpdate]:
         """Advance selected vessels from a successful poll, sharing its AIS rows with the API."""
+        ais_rows = tuple(ais_rows)
+        # An empty or nameless provider response cannot establish another ship's
+        # absence. A usable MMSI position in it may still advance that ship.
+        can_observe_absence = any(
+            isinstance(row, dict) and _key(_text(row, _NAME_FIELDS)) for row in ais_rows
+        )
         vessels = self._catalogue(ais_rows)
         targets = _match_targets(vessels, pilot_rows, watch)
         self.matched_watch_names = tuple(sorted({
@@ -345,6 +352,7 @@ class MotionTracker:
         }))
         quiet = {_mmsi(name) or _key(name) for name in quiet_names}
         updates = []
+        missing_starts = []
         signal_losses = []
         for identity, target in targets.items():
             vessel = vessels[identity]
@@ -356,9 +364,15 @@ class MotionTracker:
                 memory.call_signs = vessel.call_signs
             newest = _newest_position(vessel.rows)
             if newest is None:
-                if memory and not vessel.rows:
+                if memory and not vessel.rows and can_observe_absence:
                     state = note_missing(memory.state, checked_at, feed_succeeded=True)
                     if state is not None:
+                        if memory.state.missing_since is None and state.missing_since is not None:
+                            missing_starts.append(MotionCheckpoint(
+                                identity, state, tuple(sorted(memory.names)), tuple(sorted(memory.call_signs)),
+                                memory.promoted_from,
+                            ))
+                            memory.promoted_from = None
                         if state.phase is MotionPhase.SIGNAL_LOST and memory.state.phase is not MotionPhase.SIGNAL_LOST:
                             if memory.state._outer_departure is not None:
                                 _report_outer_evidence_drop(min(memory.names, default=identity), "signal_lost")
@@ -418,5 +432,6 @@ class MotionTracker:
             identity: memory for identity, memory in self._remembered.items()
             if identity in targets or checked_at - memory.selected_at < _UNSELECTED_RETENTION
         }
+        self.missing_starts = tuple(missing_starts)
         self.signal_losses = tuple(signal_losses)
         return updates

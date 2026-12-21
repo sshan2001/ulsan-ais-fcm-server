@@ -1,6 +1,7 @@
 """Change detection and message format shared by the Task 6 pilot feed."""
 
 import re
+from hashlib import sha256
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from threading import Lock
@@ -280,6 +281,7 @@ class PilotAlert:
     tokens: list[str]
     ship_name: str
     body: str
+    urgent: bool = False
 
 
 class PilotAlertTracker:
@@ -291,7 +293,11 @@ class PilotAlertTracker:
         self._previous = {}
         self._subscriptions = set()
 
-    def observe(self, rows, fetched_at, watch):
+    @staticmethod
+    def _subscription(token, key):
+        return sha256(f"{token}\0{key}".encode("utf-8")).hexdigest()
+
+    def observe(self, rows, fetched_at, watch, *, storage=None):
         checked_at = datetime.fromisoformat(fetched_at.replace("Z", "+00:00"))
         if checked_at.tzinfo is None:
             raise ValueError("pilot snapshot timestamp requires a timezone")
@@ -316,12 +322,18 @@ class PilotAlertTracker:
             for key in dict.fromkeys(_ship_key(name) for name in ships):
                 if not key:
                     continue
-                subscriptions.add((token, key))
+                subscriptions.add(self._subscription(token, key))
                 tokens = recipients.setdefault(key, {})
                 if settings["enabled"] and key not in muted:
                     tokens[token] = settings
 
         with self._lock:
+            if self._checked_at is None and storage is not None:
+                saved = storage.load_pilot()
+                if saved:
+                    self._checked_at = datetime.fromisoformat(saved["at"])
+                    self._previous = {k: tuple(v) if v else None for k, v in saved["forecasts"].items()}
+                    self._subscriptions = set(saved["subscriptions"])
             if self._checked_at is not None and checked_at <= self._checked_at:
                 return []
             events = []
@@ -338,13 +350,20 @@ class PilotAlertTracker:
                 kind, _ = _pilot_status(_text(row, "status"))
                 targets = [
                     token for token, settings in candidates.items()
-                    if (token, key) in self._subscriptions
+                    if self._subscription(token, key) in self._subscriptions
                     and (previous is not None or settings["notifyNew"])
                     and kind not in settings["disabledStatuses"]
                 ]
                 if targets:
-                    events.append(PilotAlert(targets, _text(row, "shipName"), pilot_message(row)))
+                    events.append(PilotAlert(targets, _text(row, "shipName"), pilot_message(row), kind == "urgent"))
 
+            # Reserve each changed forecast before delivery. Routine polls cost no writes.
+            if storage is not None and (next_snapshot != self._previous or subscriptions != self._subscriptions):
+                storage.save_pilot({
+                    "at": checked_at.isoformat(),
+                    "forecasts": {k: list(v) if v else None for k, v in next_snapshot.items()},
+                    "subscriptions": sorted(subscriptions),
+                })
             self._checked_at = checked_at
             self._previous = next_snapshot
             self._subscriptions = subscriptions

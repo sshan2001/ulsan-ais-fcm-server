@@ -136,8 +136,10 @@ def test_still_watched_absence_differs_from_invalid_report_and_unselection():
     assert tracker.states["900000103"].missing_since is None
     observe(tracker, [], minute=2)
     assert tracker.states["900000103"].missing_since is None
-    observe(tracker, [], watch=watch, minute=3)
-    observe(tracker, [], watch=watch, minute=1443)
+    # A populated successful list distinguishes this one ship's absence from a feed outage.
+    other_ship = [ais("UNRELATED SHIP", "900000999")]
+    observe(tracker, other_ship, watch=watch, minute=3)
+    observe(tracker, other_ship, watch=watch, minute=1443)
     assert tracker.states["900000103"].phase is MotionPhase.SIGNAL_LOST
 
 

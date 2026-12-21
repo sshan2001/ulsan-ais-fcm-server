@@ -523,7 +523,7 @@ class MotionIntegrationTests(unittest.TestCase):
     def test_health_identifies_the_server_version(self):
         response = self.client.get("/health")
         self.assertEqual(response.status_code, 200)
-        self.assertEqual(response.json["version"], "3.2.7-mooring-departures")
+        self.assertEqual(response.json["version"], "3.2.8-persistent-alerts")
 
     def test_turning_off_one_ship_leaves_the_other_ship_enabled_on_the_same_phone(self):
         other_ship = "SAMPLE WAVE"

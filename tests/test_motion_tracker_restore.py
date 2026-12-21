@@ -1,6 +1,8 @@
 from datetime import UTC, datetime, timedelta
 from math import degrees
 
+import pytest
+
 from motion_integration import MotionTracker
 from motion_judgment import EventKind, MotionPhase, MotionState
 
@@ -28,6 +30,10 @@ def observe(tracker, rows, minute, *, zone="berth", watch=WATCH, pilots=(), **kw
         rows, pilots, watch, START + timedelta(minutes=minute),
         resolve_zone=lambda *_: {"zoneType": zone, "selectedZone": "SAMPLE ZONE"}, **kwargs,
     )
+
+
+def unrelated_report(minute):
+    return report(minute, name="UNRELATED SHIP", mmsi="900000999", sign="ZZ99")
 
 
 def test_restored_old_s_oil_label_follows_the_stored_position():
@@ -139,7 +145,7 @@ def test_tracker_logs_discarded_outer_departure_evidence_once_when_the_signal_is
     observe(tracker, [report(2, metres_north=1000, speed=6)], 2,
             zone="broad_area", outside_managed_distance=lambda *_: 320)
     for minute in (3, 24 * 60 + 3, 24 * 60 + 4):
-        observe(tracker, [], minute)
+        observe(tracker, [unrelated_report(minute)], minute)
 
     assert tracker.states[MMSI].phase is MotionPhase.SIGNAL_LOST
     assert capsys.readouterr().out.splitlines() == ["OUTER DEPARTURE evidence dropped: SAMPLE STAR signal_lost"]
@@ -167,9 +173,9 @@ def test_signal_loss_is_exported_once_without_a_new_ais_timestamp():
         names=("SAMPLE STAR",), call_signs=("AB12",), restored_at=START,
     )
 
-    assert observe(tracker, [], 1) == []
+    assert observe(tracker, [unrelated_report(1)], 1) == []
     assert tracker.signal_losses == ()
-    assert observe(tracker, [], 1441) == []
+    assert observe(tracker, [unrelated_report(1441)], 1441) == []
     [loss] = tracker.signal_losses
     assert loss.identity == MMSI
     assert loss.names == ("SAMPLE STAR",)
@@ -177,8 +183,114 @@ def test_signal_loss_is_exported_once_without_a_new_ais_timestamp():
     assert loss.state.phase is MotionPhase.SIGNAL_LOST
     assert loss.state.last_observed_at == START
 
-    assert observe(tracker, [], 1442) == []
+    assert observe(tracker, [unrelated_report(1442)], 1442) == []
     assert tracker.signal_losses == ()
+
+
+def test_missing_start_checkpoint_is_exported_once_before_the_24_hour_loss():
+    tracker = MotionTracker()
+    tracker.restore(
+        MMSI, MotionState(MotionPhase.ANCHORED, START, POSITION, "SAMPLE ZONE"),
+        names=("sample star",), call_signs=("ab-12",), restored_at=START,
+    )
+    assert tracker.missing_starts == tracker.signal_losses == ()
+
+    assert observe(tracker, [unrelated_report(1)], 1) == []
+    [begin] = tracker.missing_starts
+    assert begin.identity == MMSI
+    assert begin.names == ("SAMPLE STAR",)
+    assert begin.call_signs == ("AB12",)
+    assert begin.state.phase is MotionPhase.ANCHORED
+    assert begin.state.last_observed_at == START
+    assert begin.state.missing_since == START + timedelta(minutes=1)
+    assert tracker.signal_losses == ()
+
+    observe(tracker, [unrelated_report(2)], 2)
+    assert tracker.missing_starts == tracker.signal_losses == ()
+    observe(tracker, [unrelated_report(1441)], 1441)
+    assert tracker.missing_starts == ()
+    assert len(tracker.signal_losses) == 1
+    observe(tracker, [unrelated_report(1442)], 1442)
+    assert tracker.missing_starts == tracker.signal_losses == ()
+
+
+def test_saved_missing_start_survives_restart_midway_through_24_hours():
+    first = MotionTracker()
+    first.restore(
+        MMSI, MotionState(MotionPhase.BERTHED, START, POSITION, "SAMPLE ZONE"),
+        names=("SAMPLE STAR",), restored_at=START,
+    )
+    observe(first, [unrelated_report(1)], 1)
+    [begin] = first.missing_starts
+
+    restarted = MotionTracker()
+    restarted.restore(
+        begin.identity, begin.state, names=begin.names, call_signs=begin.call_signs,
+        restored_at=START + timedelta(hours=12),
+    )
+    for minute in (720, 1440):
+        observe(restarted, [unrelated_report(minute)], minute)
+        assert restarted.missing_starts == restarted.signal_losses == ()
+        assert restarted.states[MMSI].missing_since == START + timedelta(minutes=1)
+    observe(restarted, [unrelated_report(1441)], 1441)
+    [lost] = restarted.signal_losses
+    assert lost.state.missing_since == begin.state.missing_since
+    assert lost.state.phase is MotionPhase.SIGNAL_LOST
+    assert restarted.missing_starts == ()
+
+
+@pytest.mark.parametrize("rows", [[], [None, {}], [{"aisVsslNm": "UNKNOWN"}], [{"aisVsslNm": "---"}]])
+def test_empty_or_nameless_feed_cannot_start_or_confirm_missing(rows):
+    tracker = MotionTracker()
+    initial = MotionState(MotionPhase.BERTHED, START, POSITION, "SAMPLE ZONE")
+    tracker.restore(MMSI, initial, names=("SAMPLE STAR",), restored_at=START)
+    for minute in (1, 1441):
+        observe(tracker, rows, minute)
+        assert tracker.states[MMSI] == initial
+        assert tracker.missing_starts == tracker.signal_losses == ()
+
+    # A later successful list can start absence, but the outage did not start its clock.
+    observe(tracker, [unrelated_report(1442)], 1442)
+    [begin] = tracker.missing_starts
+    assert begin.state.missing_since == START + timedelta(minutes=1442)
+    observe(tracker, rows, 2882)
+    assert tracker.states[MMSI] == begin.state
+    assert tracker.missing_starts == tracker.signal_losses == ()
+
+
+def test_nameless_feed_still_advances_an_identified_vessel_without_marking_others_missing():
+    tracker = MotionTracker()
+    tracker.restore(
+        MMSI, MotionState(MotionPhase.BERTHED, START, POSITION, "SAMPLE ZONE"),
+        names=("SAMPLE STAR",), restored_at=START,
+    )
+    tracker.restore(
+        "900000104", MotionState(MotionPhase.BERTHED, START, POSITION, "SAMPLE ZONE"),
+        names=("OTHER SHIP",), restored_at=START,
+    )
+    watch = {"phone": {"ships": [MMSI, "OTHER SHIP"]}}
+    [update] = observe(tracker, [report(1, name="")], 1, watch=watch)
+    assert update.identity == MMSI
+    assert update.state.last_observed_at == START + timedelta(minutes=1)
+    assert tracker.states["900000104"].missing_since is None
+    assert tracker.missing_starts == tracker.signal_losses == ()
+
+
+def test_fresh_return_clears_missing_start_and_a_later_absence_opens_a_new_one():
+    tracker = MotionTracker()
+    tracker.restore(
+        MMSI, MotionState(MotionPhase.BERTHED, START, POSITION, "SAMPLE ZONE"),
+        names=("SAMPLE STAR",), restored_at=START,
+    )
+    observe(tracker, [unrelated_report(1)], 1)
+    [begin] = tracker.missing_starts
+    [returned] = observe(tracker, [report(2)], 2)
+    assert returned.previous.missing_since == begin.state.missing_since
+    assert returned.state.missing_since is None
+    assert tracker.missing_starts == tracker.signal_losses == ()
+    observe(tracker, [unrelated_report(3)], 3)
+    [again] = tracker.missing_starts
+    assert again.state.missing_since == START + timedelta(minutes=3)
 
 
 def test_restoring_older_state_never_rewinds_live_observations():

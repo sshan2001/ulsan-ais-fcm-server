@@ -15,6 +15,12 @@ from berthing_learning import BerthingLearner
 from motion_integration import MotionTracker, MotionUpdate
 from motion_judgment import EventKind
 from mooring import OIL_BUOYS
+from device_registry import DeviceRegistry, RegistrationUnavailable
+from registration_storage import FirestoreRegistrationStore
+from missing_notices import missing_notices
+from notification_policy import (
+    InvalidNotificationSettings, android_channel, parse_notification_settings, should_deliver,
+)
 from motion_storage import FirestoreMotionStore, MotionPersistence, TransitionRecord
 from ship_timeline import FirestoreTimelineStore, ShipTimeline
 from pilot_alerts_v2 import PilotAlertTracker, validated_pilot_settings
@@ -64,7 +70,7 @@ motion_cycle_lock = threading.Lock()
 berthing_learner = BerthingLearner()
 berthing_lock = threading.Lock()
 
-SERVER_VERSION = "3.2.7-mooring-departures"
+SERVER_VERSION = "3.2.8-persistent-alerts"
 SERVER_STARTED_AT = datetime.now(timezone.utc).isoformat()
 
 MANAGED_POINT_BUFFER_KM = float(os.environ.get("ULSAN_MANAGED_POINT_BUFFER_KM", "1.5"))
@@ -118,7 +124,7 @@ last_sent_count = 0
 last_watched_count = 0
 last_check_duration_ms = 0
 health_lock = threading.Lock()
-watch_lock = threading.Lock()
+watch_lock = threading.RLock()
 event_history_lock = threading.Lock()
 pilot_alert_tracker = PilotAlertTracker()
 
@@ -266,7 +272,6 @@ def mark_baseline_pending_for_missing_state(ships: List[str], source: str = "reg
 
     added: List[str] = []
     ts = now_iso()
-    token_hint = str(token or "")[:12]
 
     for ship in normalized:
         name = normalize_ship_name(ship)
@@ -279,7 +284,6 @@ def mark_baseline_pending_for_missing_state(ships: List[str], source: str = "reg
                 "shipName": name,
                 "createdAt": ts,
                 "source": source,
-                "tokenHint": token_hint,
                 "reason": "initial baseline pending",
             }
             added.append(name)
@@ -517,8 +521,8 @@ def update_health_from_check_result(result: Dict[str, Any], duration_ms: int = 0
 
 
 def build_server_health_payload(include_files: bool = True) -> Dict[str, Any]:
-    watch = read_json(WATCH_FILE, {}) if include_files else {}
-    tokens = read_json(TOKENS_FILE, []) if include_files else []
+    watch = _watch_snapshot() if include_files else {}
+    tokens = _token_snapshot() if include_files else []
     history = read_json(EVENT_FILE, []) if include_files else []
     state = read_json(AIS_SHIP_STATE_FILE, {}) if include_files else {}
     baseline = read_json(AIS_BASELINE_FILE, {}) if include_files else {}
@@ -643,6 +647,47 @@ def init_firebase() -> None:
         firebase_error = str(exc)
 
 
+def _connect_registration_storage():
+    if not (FIREBASE_SERVICE_ACCOUNT_JSON or FIREBASE_SERVICE_ACCOUNT_FILE or os.getenv("RENDER")):
+        return None  # Deliberately offline development and isolated tests only.
+    if not firebase_ready or firebase_admin is None:
+        raise RegistrationUnavailable()
+    from firebase_admin import firestore
+
+    return FirestoreRegistrationStore(firestore.client(app=firebase_admin.get_app()))
+
+
+registration_cache = DeviceRegistry(_connect_registration_storage)
+
+
+@app.errorhandler(InvalidNotificationSettings)
+def invalid_notification_settings(_error):
+    return jsonify({"ok": False, "error": "invalid notification settings"}), 400
+
+
+@app.errorhandler(RegistrationUnavailable)
+def unavailable_registration_store(_error):
+    return jsonify({"ok": False, "error": "registration storage unavailable"}), 503
+
+
+def _watch_snapshot() -> dict:
+    with watch_lock:
+        snapshot = registration_cache.watch()
+        return read_json(WATCH_FILE, {}) if snapshot is None else snapshot
+
+
+def _token_snapshot() -> list:
+    with watch_lock:
+        snapshot = registration_cache.tokens()
+        return read_json(TOKENS_FILE, []) if snapshot is None else snapshot
+
+
+def _save_watch(token: str, watch: dict) -> None:
+    # Called inside watch_lock, after reading an isolated snapshot.
+    if not registration_cache.put_watch(token, watch.get(token)):
+        write_json(WATCH_FILE, watch)
+
+
 def _connect_motion_storage() -> FirestoreMotionStore | None:
     if not firebase_ready or firebase_admin is None:
         return None
@@ -701,16 +746,29 @@ def send_fcm_to_tokens(target_tokens: List[str], title: str, body: str, data: Di
 
     success = 0
     errors = []
+    watch = _watch_snapshot()
+    category = (data or {}).get("eventType", "")
 
     for token in target_tokens:
+        record = watch.get(token, {})
+        if not should_deliver(record, category, datetime.now(timezone.utc),
+                              urgent=(data or {}).get("urgent") == "true"):
+            continue
+        channel = android_channel(record)
+        metadata = dict(data or {})
+        if channel:
+            metadata["channelId"] = channel
         try:
             msg = messaging.Message(
                 token=token,
                 notification=messaging.Notification(title=title, body=body),
-                data=data or {},
+                data=metadata,
                 android=messaging.AndroidConfig(
                     priority="high",
-                    notification=messaging.AndroidNotification(sound="default"),
+                    notification=messaging.AndroidNotification(
+                        channel_id=channel,
+                        sound=None if channel in ("ulsan_ais_silent", "ulsan_ais_vibrate") else "default",
+                    ),
                 ),
             )
             message_id = messaging.send(msg)
@@ -718,8 +776,8 @@ def send_fcm_to_tokens(target_tokens: List[str], title: str, body: str, data: Di
             success += 1
             last_alert_sent_at = now_iso()
         except Exception as exc:
-            print(f"FCM ERROR: {exc}")
-            errors.append(str(exc))
+            print(f"FCM ERROR: {type(exc).__name__}")
+            errors.append(type(exc).__name__)
 
     return {
         "ok": True,
@@ -731,7 +789,7 @@ def send_fcm_to_tokens(target_tokens: List[str], title: str, body: str, data: Di
 
 def tokens_for_ship(ship_name: str) -> List[str]:
     normalized = normalize_ship_name(ship_name)
-    watch = read_json(WATCH_FILE, {})
+    watch = _watch_snapshot()
     result = []
 
     for token, item in watch.items():
@@ -745,7 +803,7 @@ def tokens_for_ship(ship_name: str) -> List[str]:
 
 def notification_disabled_tokens_for_ship(ship_name: str) -> List[str]:
     normalized = normalize_ship_name(ship_name)
-    watch = read_json(WATCH_FILE, {})
+    watch = _watch_snapshot()
     result = []
 
     for token, item in watch.items():
@@ -759,21 +817,28 @@ def notification_disabled_tokens_for_ship(ship_name: str) -> List[str]:
 
 def record_pilot_alert_changes(rows: List[Dict[str, Any]], fetched_at: str) -> None:
     with watch_lock:
-        watch = read_json(WATCH_FILE, {})
-    alerts = pilot_alert_tracker.observe(rows, fetched_at, watch if isinstance(watch, dict) else {})
+        watch = _watch_snapshot()
+    alerts = pilot_alert_tracker.observe(rows, fetched_at, watch if isinstance(watch, dict) else {},
+                                        storage=registration_cache)
     entries = []
     for alert in alerts:
         event_type = "pilot_forecast_changed"
         title = "도선예보 변경"
         sent_at = now_iso()
-        result = send_fcm_to_tokens(alert.tokens, title, alert.body, {
+        data = {
             "source": "ulsan_ais_fcm_server",
             "eventType": event_type,
             "shipName": alert.ship_name,
             "eventTime": fetched_at,
             "sentAt": sent_at,
-        })
-        if result["success"] > 0:
+            "urgent": "true" if alert.urgent else "false",
+        }
+        delivered = [
+            token for token in alert.tokens
+            if should_deliver(watch[token], event_type, datetime.now(timezone.utc), urgent=alert.urgent)
+            and send_fcm_to_tokens([token], title, alert.body, data)["success"] > 0
+        ]
+        if delivered:
             entries.append({
                 "type": event_type,
                 "shipName": alert.ship_name,
@@ -782,9 +847,9 @@ def record_pilot_alert_changes(rows: List[Dict[str, Any]], fetched_at: str) -> N
                 "eventTime": fetched_at,
                 "time": fetched_at,
                 "sentAt": sent_at,
-                "success": result["success"],
+                "success": len(delivered),
                 # 받은 기기만 /alert-history에서 이 기록을 본다(응답에는 절대 내보내지 않음).
-                "recipientTokens": list(alert.tokens),
+                "recipientTokens": delivered,
             })
     append_event_history(entries)
 
@@ -1559,7 +1624,7 @@ def portmis_filtered_items(args: Dict[str, Any]) -> Dict[str, Any]:
     token = str(args.get("token") or "").strip()
     tracked_keys = set()
     if tracked_only:
-        watch = read_json(WATCH_FILE, {})
+        watch = _watch_snapshot()
         if isinstance(watch, dict):
             if token and isinstance(watch.get(token), dict):
                 tracked_keys.update(normalize_ship_match_key(name) for name in unique_ship_list(watch[token].get("ships", [])))
@@ -1675,7 +1740,12 @@ def register_token():
     if not token:
         return jsonify({"ok": False, "error": "token is required"}), 400
 
-    tokens: List[Dict[str, Any]] = read_json(TOKENS_FILE, [])
+    with watch_lock:
+        return _register_device_token(token, payload)
+
+
+def _register_device_token(token: str, payload: dict):
+    tokens: List[Dict[str, Any]] = _token_snapshot()
     now = now_iso()
     found = False
 
@@ -1702,7 +1772,9 @@ def register_token():
             "lastSeenAt": now,
         })
 
-    write_json(TOKENS_FILE, tokens)
+    record = next(item for item in tokens if item["token"] == token)
+    if not registration_cache.put_token(token, record):
+        write_json(TOKENS_FILE, tokens)
     return jsonify({"ok": True, "registered": True, "tokenCount": len(tokens), "time": now})
 
 
@@ -1710,7 +1782,7 @@ def register_token():
 def token_count():
     if not require_api_key():
         return jsonify({"ok": False, "error": "invalid api key"}), 401
-    tokens = read_json(TOKENS_FILE, [])
+    tokens = _token_snapshot()
     return jsonify({"ok": True, "tokenCount": len(tokens)})
 
 
@@ -1729,7 +1801,7 @@ def send_test():
     if token:
         target_tokens = [token]
     else:
-        stored = read_json(TOKENS_FILE, [])
+        stored = _token_snapshot()
         target_tokens = [
             str(item.get("token", "")).strip()
             for item in stored
@@ -3177,7 +3249,7 @@ def _perform_legacy_ais_check_once(
             "time": now_iso(),
         }
 
-    watch = read_json(WATCH_FILE, {})
+    watch = _watch_snapshot()
     watched_ships = set()
 
     for _, item in watch.items():
@@ -3417,6 +3489,10 @@ def _motion_notice(update, transition, snapshot):
         EventKind.FAIRWAY_ENTERED: (f"fairway_entered:{zone_id}", f"{zone} 진입 · 항로 이동", "🧭"),
     }
     code, label, icon = codes[transition.kind]
+    origin = update.previous.departure_anchorage if update.previous else None
+    if transition.kind is EventKind.ANCHORED and origin and origin != zone:
+        # This replaces the usual arrival push. Never send both for the same stop.
+        code, label = f"anchorage_move:{zone_id}", f"묘박지 이동 · {origin} → {zone}"
     if transition.kind is EventKind.OUTER_ARRIVAL and not snapshot["managedArea"]:
         label += " · 울산항 외곽"
     event_time = transition.observed_at.isoformat()
@@ -3454,7 +3530,78 @@ def _motion_notice(update, transition, snapshot):
     }
 
 
-def _active_motion_check(updates, watch, snapshots, baseline_pending, *, ais_count, source, force, now):
+def _deliver_ais_event(event, data, recipients, result, history):
+    delivered = []
+    for token in recipients:
+        delivery = send_fcm_to_tokens([token], event["title"], event["body"], data)
+        if delivery["success"] > 0:
+            delivered.append(token)
+        elif len(result["errors"]) < 5:
+            result["errors"].append("FCM send failed")
+    event["success"] = len(delivered)
+    result["events"].append(event)
+    if delivered:
+        sent = {key: event[key] for key in ("shipName", "eventType", "eventTime", "sentAt")}
+        result["sentShips"].append(sent)
+        history.append((event, sent, delivered))
+    return delivered
+
+
+def _missing_targets(record):
+    muted = {normalize_ship_match_key(name) for name in record.get("notificationOffShips", ())}
+    return {normalize_ship_match_key(name): name for name in record.get("ships", ())
+            if normalize_ship_match_key(name) not in muted}
+
+
+def _send_missing_alerts(ais_rows, watch, now, result, history):
+    if not ais_rows:
+        return
+    ships = set()
+    check_schedule = False
+    for record in watch.values():
+        if not isinstance(record, dict):
+            continue
+        scheduled = should_deliver(record, "scheduled_missing_ais", now)
+        if not scheduled and not (motion_tracker.signal_losses and should_deliver(record, "long_no_signal", now)):
+            continue
+        targets = _missing_targets(record)
+        if targets:
+            ships.update(targets.values())
+            check_schedule = check_schedule or scheduled
+    if not ships:
+        return
+    pilot = v2_pilot_cache.snapshot()
+    proposals = missing_notices(
+        sorted(ships), ais_rows, pilot.items if check_schedule and not pilot.failed_at else (),
+        portmis_filtered_items({})["items"] if check_schedule else (), motion_tracker.signal_losses, now,
+    )
+    for event in proposals:
+        ship = normalize_ship_match_key(event["shipName"])
+        kind, stamp = event["eventType"], event["eventTime"]
+        recipients = []
+        with watch_lock:
+            current = _watch_snapshot()
+            for token, record in current.items():
+                if (ship not in _missing_targets(record) or not should_deliver(record, kind, now)
+                        or not should_deliver(record, kind, datetime.fromisoformat(stamp))):
+                    continue
+                seen = record.setdefault("missingNotices", {}).setdefault(ship, {})
+                if seen.get(kind, "") >= stamp:
+                    continue
+                # Save the specific due time before sending, even across a restart.
+                seen[kind] = stamp
+                _save_watch(token, current)
+                recipients.append(token)
+        if recipients:
+            event.update(sourceTime=stamp, createdAt=now_iso(), sentAt=now_iso())
+            data = {key: event[key] for key in (
+                "shipName", "eventType", "eventTime", "sourceTime", "createdAt", "sentAt",
+            )}
+            data["source"] = "ulsan_ais_fcm_server"
+            _deliver_ais_event(event, data, recipients, result, history)
+
+
+def _active_motion_check(updates, watch, snapshots, baseline_pending, *, ais_count, source, force, now, ais_rows=()):
     watched = {name for item in watch.values() if isinstance(item, dict)
                for name in unique_ship_list(item.get("ships", []))}
     detected = list(motion_tracker.matched_watch_names)
@@ -3478,7 +3625,7 @@ def _active_motion_check(updates, watch, snapshots, baseline_pending, *, ais_cou
 
     history = []
     remaining_pending = {name: value for name, value in baseline_pending.items() if name in watched}
-    for checkpoint in motion_tracker.signal_losses:
+    for checkpoint in (*motion_tracker.missing_starts, *motion_tracker.signal_losses):
         motion_persistence.checkpoint(
             checkpoint.identity, checkpoint.state, checkpoint.names, checkpoint.call_signs, now,
             promoted_from=checkpoint.promoted_from,
@@ -3504,6 +3651,7 @@ def _active_motion_check(updates, watch, snapshots, baseline_pending, *, ais_cou
         if not update.events and (
             update.promoted_from or (update.previous is not None and (
                 update.previous.phase != update.state.phase
+                or update.previous.missing_since != update.state.missing_since
                 or update.previous.buoy_radius_m != update.state.buoy_radius_m
             ))
         ):
@@ -3522,6 +3670,13 @@ def _active_motion_check(updates, watch, snapshots, baseline_pending, *, ais_cou
                 _checkpoint_motion(update, now, record)
                 continue
             event = _motion_notice(update, transition, snapshot)
+            recipients = [token for token in update.recipient_tokens
+                          if should_deliver(watch.get(token, {}), event["eventType"], now)]
+            if not recipients:
+                result["skippedShips"].append({"shipName": update.ship_name,
+                                               "eventType": event["eventType"], "reason": "device_settings"})
+                _checkpoint_motion(update, now, record)
+                continue
             if should_suppress_outside_managed_area_event(snapshot, event["eventType"]):
                 skipped = {**event, "reason": "outside_managed_area"}
                 result["skippedShips"].append(skipped)
@@ -3543,21 +3698,11 @@ def _active_motion_check(updates, watch, snapshots, baseline_pending, *, ais_cou
                 "source": "ulsan_ais_fcm_server",
                 "managedArea": str(snapshot["managedArea"]).lower(),
             }
-            delivered = []
-            for token in update.recipient_tokens:
-                delivery = send_fcm_to_tokens([token], event["title"], event["body"], data)
-                if delivery["success"] > 0:
-                    delivered.append(token)
-                elif len(result["errors"]) < 5:
-                    result["errors"].append("FCM send failed")
-            event["success"] = len(delivered)
-            result["events"].append(event)
-            if delivered:
-                sent = {key: event[key] for key in ("shipName", "eventType", "eventTime", "sentAt")}
-                result["sentShips"].append(sent)
-                history.append((event, sent, delivered))
+            delivered = _deliver_ais_event(event, data, recipients, result, history)
             _checkpoint_motion(update, now, replace(record, delivery="sent" if delivered else "unconfirmed"))
 
+    if source == "auto" and firebase_ready:
+        _send_missing_alerts(ais_rows, watch, now, result, history)
     motion_persistence.flush(now)
     _write_recent_ais_state(snapshots)
     if remaining_pending != baseline_pending:
@@ -3606,7 +3751,7 @@ def perform_ais_check_once(
                     "source": source, "time": now_iso(),
                 }
         with watch_lock:
-            watch = read_json(WATCH_FILE, {})
+            watch = _watch_snapshot()
         snapshots = read_json(AIS_SHIP_STATE_FILE, {})
         pending = read_json(AIS_BASELINE_FILE, {})
         watch = watch if isinstance(watch, dict) else {}
@@ -3618,7 +3763,8 @@ def perform_ais_check_once(
                 pilot_rows = (*pilot_rows, *berthing_learner.pending_rows(now))
         updates = motion_tracker.observe(
             ais_list, pilot_rows, watch, now,
-            resolve_zone=resolve_zone_decision, quiet_names=set(snapshots).union(pending),
+            resolve_zone=resolve_zone_decision,
+            quiet_names=set(snapshots).union(pending, registration_cache.restored_ships),
             outside_managed_distance=_distance_outside_managed_area_m,
         )
         if updates:
@@ -3626,6 +3772,7 @@ def perform_ais_check_once(
         if AIS_MOTION_MODE == "active":
             result = _active_motion_check(
                 updates, watch, snapshots, pending, ais_count=len(ais_list), source=source, force=force, now=now,
+                ais_rows=ais_list,
             )
             with berthing_lock:
                 learned = [trip for update in updates if (trip := berthing_learner.observe_berthing(update))]
@@ -3694,7 +3841,7 @@ def auto_checker_loop() -> None:
 
     print(f"AUTO CHECKER LOOP START enabled={AUTO_CHECK_ENABLED} interval={AUTO_CHECK_INTERVAL_SECONDS}s")
 
-    # 서버 부팅 직후 앱 토큰/감시목록 등록 시간을 조금 기다립니다.
+    # 새 worker의 시작을 기다린 뒤 첫 자동 수집에서 등록 목록을 복원합니다.
     time.sleep(20)
 
     while True:
@@ -3767,9 +3914,10 @@ def save_watch_registration(
     ships: List[str] | None,
     notification_off_ships: List[str],
     source: str = "",
+    notification_settings: dict | None = None,
 ) -> Dict[str, Any]:
     with watch_lock:
-        watch = read_json(WATCH_FILE, {})
+        watch = _watch_snapshot()
         if not isinstance(watch, dict):
             watch = {}
         if ships is None:
@@ -3783,10 +3931,18 @@ def save_watch_registration(
             }
             if source:
                 record["source"] = source
-            if isinstance(previous, dict) and "pilotAlertSettings" in previous:
-                record["pilotAlertSettings"] = previous["pilotAlertSettings"]
+            if isinstance(previous, dict):
+                for key in ("pilotAlertSettings", "notificationSettings"):
+                    if key in previous:
+                        record[key] = previous[key]
+                if previous.get("missingNotices"):
+                    keys = {normalize_ship_match_key(name) for name in ships}
+                    record["missingNotices"] = {key: times for key, times in previous["missingNotices"].items()
+                                                if key in keys}
+            if notification_settings is not None:
+                record["notificationSettings"] = notification_settings
             watch[token] = record
-        write_json(WATCH_FILE, watch)
+        _save_watch(token, watch)
         return watch
 
 
@@ -3802,12 +3958,14 @@ def set_pilot_alert_settings():
         return jsonify({"ok": False, "error": "invalid pilot alert settings"}), 400
 
     with watch_lock:
-        watch = read_json(WATCH_FILE, {})
+        watch = _watch_snapshot()
         record = watch.get(token.strip()) if isinstance(watch, dict) else None
         if not isinstance(record, dict):
             return jsonify({"ok": False, "error": "watch registration required"}), 404
         record["pilotAlertSettings"] = settings
-        write_json(WATCH_FILE, watch)
+        if (notification_settings := parse_notification_settings(payload)) is not None:
+            record["notificationSettings"] = notification_settings
+        _save_watch(token.strip(), watch)
     return jsonify({"ok": True})
 
 
@@ -3828,7 +3986,8 @@ def register_watch():
 
     normalized_ships = unique_ship_list(ships)
     notification_off_ships = [name for name in notification_off_ships if name in normalized_ships]
-    watch = save_watch_registration(token, normalized_ships, notification_off_ships)
+    watch = save_watch_registration(token, normalized_ships, notification_off_ships,
+                                    notification_settings=parse_notification_settings(payload))
 
     baseline_pending_added = mark_baseline_pending_for_missing_state(
         normalized_ships,
@@ -3840,7 +3999,7 @@ def register_watch():
     summary = watch_summary(watch, token=token, ship_name=ship_name)
 
     print(
-        f"REGISTER WATCH token={token[:12]}... ships={normalized_ships} "
+        f"REGISTER WATCH ships={normalized_ships} "
         f"baselinePending={baseline_pending_added} summary={summary}"
     )
 
@@ -3875,7 +4034,7 @@ def set_ship_notification():
         return jsonify({"ok": False, "error": "shipName is required"}), 400
 
     with watch_lock:
-        watch = read_json(WATCH_FILE, {})
+        watch = _watch_snapshot()
         if not isinstance(watch, dict):
             watch = {}
         item = watch.get(token)
@@ -3897,10 +4056,10 @@ def set_ship_notification():
         item["updatedAt"] = now_iso()
         item["source"] = "set-ship-notification"
         watch[token] = item
-        write_json(WATCH_FILE, watch)
+        _save_watch(token, watch)
 
     summary = watch_summary(watch, token=token, ship_name=ship_name)
-    print(f"SET SHIP NOTIFICATION token={token[:12]}... ship={ship_name} enabled={enabled_bool} summary={summary}")
+    print(f"SET SHIP NOTIFICATION ship={ship_name} enabled={enabled_bool} summary={summary}")
 
     return jsonify({
         "ok": True,
@@ -3930,12 +4089,13 @@ def unregister_watch():
 
     normalized_ships = unique_ship_list(ships)
     notification_off_ships = [name for name in notification_off_ships if name in normalized_ships]
-    watch = save_watch_registration(token, normalized_ships or None, notification_off_ships)
+    watch = save_watch_registration(token, normalized_ships or None, notification_off_ships,
+                                    notification_settings=parse_notification_settings(payload))
 
     ship_name = str(payload.get("shipName", "")).strip()
     summary = watch_summary(watch, token=token, ship_name=ship_name)
 
-    print(f"UNREGISTER WATCH token={token[:12]}... ships={normalized_ships} summary={summary}")
+    print(f"UNREGISTER WATCH ships={normalized_ships} summary={summary}")
 
     return jsonify({
         "ok": True,
@@ -3957,7 +4117,7 @@ def watch_status():
     payload = request.get_json(silent=True) or {}
     token = str(payload.get("token", "")).strip()
 
-    watch = read_json(WATCH_FILE, {})
+    watch = _watch_snapshot()
     my_ships = []
     my_notification_off_ships = []
     if token and token in watch and isinstance(watch[token], dict):
@@ -4006,7 +4166,7 @@ def my_watch():
         or str(request.args.get("token", "")).strip()
     )
 
-    watch = read_json(WATCH_FILE, {})
+    watch = _watch_snapshot()
     if not isinstance(watch, dict):
         watch = {}
 
@@ -4019,7 +4179,8 @@ def my_watch():
     # Render 재배포 후 /tmp 데이터가 비어도 앱이 로컬 SharedPreferences의 선박목록을 보내주면 즉시 복구합니다.
     if token and incoming_ships:
         incoming_notification_off_ships = [name for name in incoming_notification_off_ships if name in incoming_ships]
-        watch = save_watch_registration(token, incoming_ships, incoming_notification_off_ships, "my-watch-sync")
+        watch = save_watch_registration(token, incoming_ships, incoming_notification_off_ships, "my-watch-sync",
+                                        notification_settings=parse_notification_settings(payload))
         baseline_pending_added = mark_baseline_pending_for_missing_state(
             incoming_ships,
             source="my-watch-sync",
@@ -4036,7 +4197,7 @@ def my_watch():
     summary = watch_summary(watch, token=token)
 
     print(
-        f"MY WATCH token={token[:12]}... incoming={incoming_ships} "
+        f"MY WATCH incoming={incoming_ships} "
         f"synced={synced} baselinePending={baseline_pending_added} "
         f"myShips={my_ships} notificationOff={my_notification_off_ships} summary={summary}"
     )
@@ -4344,5 +4505,6 @@ def alerts_demo():
 
 
 if __name__ == "__main__":
+    start_auto_checker()
     port = int(os.environ.get("PORT", "5000"))
     app.run(host="0.0.0.0", port=port)

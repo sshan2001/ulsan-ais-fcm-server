@@ -140,6 +140,8 @@ class MotionState:
     # A berth or anchorage stop the ship held when its signal was lost; its spot stays in reference_position.
     held_before_loss: MotionPhase | None = None
     buoy_radius_m: float | None = None
+    # Used only to choose the alert category for the next confirmed stop.
+    departure_anchorage: str | None = None
 
 
 def parse_ais_report_time(updt_tm: object) -> datetime | None:
@@ -410,7 +412,8 @@ def _advance_outer_departure(
     departed = any(event.kind in (EventKind.DEPARTURE, EventKind.ANCHORAGE_DEPARTURE) for event in events)
     if not departed and not previous.outer_departure_pending:
         return state, events
-    closed = {"outer_departure_pending": False, "_outer_departure": None, "outer_departure_since": None}
+    closed = {"outer_departure_pending": False, "_outer_departure": None, "outer_departure_since": None,
+              "departure_anchorage": None}
     if state.phase in (MotionPhase.BERTHED, MotionPhase.ANCHORED):
         dropped = previous._outer_departure
         if dropped is not None and dropped.outside is not None and on_evidence_dropped is not None:
@@ -428,7 +431,9 @@ def _advance_outer_departure(
     # The voyage remains open through a fairway phase change, until a stop or a confirmed exit.
     evidence = None if departed else previous._outer_departure
     distance = report.outside_managed_distance_m
-    pending = {"outer_departure_pending": True, "outer_departure_since": since}
+    origin = next((e.area_id for e in events if e.kind is EventKind.ANCHORAGE_DEPARTURE), None)
+    pending = {"outer_departure_pending": True, "outer_departure_since": since,
+               "departure_anchorage": origin if departed else previous.departure_anchorage}
     if distance is None or not isfinite(distance) or distance < 0:
         return replace(state, _outer_departure=evidence, **pending), events
     under_way = report.speed_knots is not None and report.speed_knots >= _OUTER_DEPARTURE_MIN_SPEED_KN
